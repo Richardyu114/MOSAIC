@@ -725,6 +725,10 @@ MOSAIC 按私有运行方式设计。
 
 MOSAIC 当前处于产品设计和仓库启动阶段。本仓库包含产品定义、架构方向、集成契约、文档，以及拟定的报告和记忆格式。运行时实现将分阶段推进，优先完成环境发现、栈解析、provider 配置、模型启动、基线测量和报告生成。
 
+## 开发设计文档
+
+- [MOSAIC 实现设计文档](docs/implementation-design.zh-CN.md)
+
 ## 参考项目
 
 - [AMD Skills](https://github.com/amd/skills)

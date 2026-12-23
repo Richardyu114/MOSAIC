@@ -725,6 +725,10 @@ A future multi-tenant service will need a threat model, least-privilege runner, 
 
 MOSAIC is currently in product design and repository bootstrap. This repository contains the product definition, architecture direction, integration contracts, documentation, and the proposed report and memory formats. Runtime implementation is planned in incremental slices, starting with discovery, stack resolution, provider configuration, bring-up, baseline measurement, and report generation.
 
+## Documentation
+
+- [中文实现设计文档](docs/implementation-design.zh-CN.md)
+
 ## References
 
 - [AMD Skills](https://github.com/amd/skills)
