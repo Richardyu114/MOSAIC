@@ -140,7 +140,8 @@ flowchart LR
     P --> M[Memory and artifact index]
     R --> K[Compatibility graph and lock file]
     R --> E[Docker ROCm framework libraries]
-    D --> L[Capability registry]
+    D --> Z[Performance model and stop controller]
+    Z --> L[Capability registry]
     L --> H[Hyperloom adapter]
     L --> G[GEAK adapter]
     L --> S[AMD Skills adapter]
@@ -252,6 +253,190 @@ The director follows several rules.
 - The model can suggest a new search lane, but the control plane decides whether the lane fits the declared budget and permissions.
 
 The director can invite divergent ideas when the profile is ambiguous. Those ideas enter a bounded experiment queue with a lower confidence label. They do not bypass the same evidence gates.
+
+
+## Open-ended optimization and performance ceilings
+
+A user may provide only a broad instruction such as “bring up this workload and optimize it as far as possible.” MOSAIC must turn that instruction into a finite, evidence-based search. An open-ended request is treated as a request to discover the attainable frontier under declared hardware, software, workload, quality, and resource constraints.
+
+### Turn a vague request into an optimization contract
+
+When the user gives no metric, MOSAIC infers a default objective from the workload shape.
+
+- Interactive serving prioritizes correctness, TTFT, TPOT or ITL, tail latency, then throughput under those latency constraints.
+- Offline batch workloads prioritize correctness, tokens per second or samples per second, total completion time, and resource efficiency.
+- An ambiguous workload enters balanced mode and produces a Pareto set across throughput, latency, memory, power, and quality.
+
+The default contract is shown before the first long run. MOSAIC can continue without another question when the run uses read-only inspection, isolated workspaces, and the configured low-risk policy. It pauses for a missing model boundary, a destructive host change, a production action, or a conflict between material objectives.
+
+A contract contains the objective, constraints, baseline source, ceiling method, budget, and stop policy.
+
+```yaml
+objective:
+  mode: balanced
+  primary_metric: auto
+  secondary_metrics:
+    - p95_latency
+    - memory
+    - power
+
+constraints:
+  correctness: no_regression
+  quality: no_regression
+  production_changes: require_approval
+
+baseline:
+  source: auto_discovered
+  status: provisional
+
+ceiling:
+  method: hardware_plus_profile
+  confidence: low
+
+budget:
+  wall_time: auto
+  gpu_hours: auto
+  max_experiments: auto
+
+stop:
+  plateau_rounds: configurable
+  minimum_gain: configurable
+  practical_ceiling_gap: configurable
+```
+
+The contract is updated as MOSAIC learns more about the workload. A run can begin with low confidence about its ceiling, establish a local baseline, calibrate the machine, and increase confidence after repeated held-out validation.
+
+### Build a layered ceiling model
+
+Hardware specifications provide an initial bound. They do not describe the performance a model can actually reach. MOSAIC should keep four ceiling layers separate.
+
+| Ceiling layer | Evidence | Use |
+| --- | --- | --- |
+| Hardware theoretical ceiling | Peak compute, HBM bandwidth, xGMI, PCIe, NIC, and storage specifications | Eliminate impossible targets |
+| Calibrated hardware ceiling | GEMM, memory, collective, launch, and host-device microbenchmarks on the current stack | Reflect this host and software release |
+| Workload ceiling | Model structure, precision, quantization, request shape, parallelism, KV cache, and communication pattern | Estimate what this model can use |
+| Empirical frontier | Measured candidates across the workload matrix | Determine whether the current search is saturated |
+
+For an individual operating point, MOSAIC can estimate resource lower bounds.
+
+```text
+T_compute = workload FLOPs / effective compute throughput
+T_memory  = bytes moved / effective HBM bandwidth
+T_comm    = collective bytes / effective interconnect bandwidth
+            + collective startup latency
+T_io      = bytes read or written / effective I/O bandwidth
+            + I/O startup latency
+T_serial  = mandatory critical-path work
+```
+
+When resources overlap, the ideal lower bound is closer to the largest mandatory component.
+
+```text
+T_ideal >= max(T_compute, T_memory, T_comm, T_io, T_serial)
+```
+
+The actual model should use a trace-derived dependency graph and overlap estimates. It should not add every observed kernel duration because that can count the same wall-clock interval more than once. It should also separate one-time model loading I/O from steady-state token generation.
+
+MOSAIC reports an interval and a confidence level instead of presenting a false point estimate.
+
+```text
+Theoretical hardware ceiling
+about 3.4x current performance
+
+Calibrated hardware ceiling
+about 2.1x current performance
+
+Workload-specific practical range
+about 1.35x to 1.55x current performance
+
+Validated best candidate
+1.29x current performance
+
+Estimated remaining measurable opportunity
+about 5% to 20%
+
+Confidence
+medium
+```
+
+### Use Amdahl reasoning to rank work
+
+Profile data tells MOSAIC how much of the critical path belongs to each lane. If a communication path accounts for 40% of total time and an intervention could make that path four times faster, the total speedup is bounded by:
+
+```text
+1 / (0.60 + 0.40 / 4) = 1.43x
+```
+
+Each proposed lane should carry its current share, plausible improvement factor, estimated end-to-end gain, implementation cost, failure risk, and validation cost. The director can then prioritize high-value experiments instead of chasing the hottest local kernel without regard to total workload impact.
+
+For concurrent serving, this calculation is performed at every relevant operating point. A result at concurrency 4 does not establish the ceiling at concurrency 128. MOSAIC keeps a Pareto frontier across concurrency, context length, output length, throughput, and tail latency.
+
+### Run an open-ended loop in three phases
+
+**Explore** establishes whether the model can run, where the main bottleneck lies, and which lanes have meaningful remaining opportunity. Cheap microbenchmarks and configuration probes are useful when they reduce uncertainty.
+
+**Search** runs experiment cards in isolated workspaces. A card contains the workload, current baseline, target metric, bottleneck, hypothesis, allowed files, tools, GPU and time budget, correctness gate, expected minimum gain, and rollback path.
+
+**Saturate** checks whether the measured frontier has entered a plateau. The search can continue when a high-value hypothesis remains open. It should stop when the expected value of another experiment falls below its cost or when the declared budget is exhausted.
+
+The director uses expected value of information when the bottleneck is uncertain. A short experiment that distinguishes memory pressure from communication pressure can be worthwhile even when its direct speedup is small.
+
+### Define stop conditions
+
+A run can finish for several independent reasons.
+
+- **Performance saturation** means the current result is close to the calibrated practical ceiling and no high-value lane remains open.
+- **Statistical saturation** means recent gains fall inside measurement noise or confidence intervals include zero.
+- **Resource exhaustion** means the wall-clock, GPU-hour, experiment-count, energy, or provider budget has been consumed.
+- **Risk stop** means correctness regressed, memory overflowed, a required model boundary disappeared, or a proposed change needs approval.
+- **Capability stop** means no available harness or native adapter can safely handle the current model or stack.
+
+Starting values such as a minimum relative gain, three plateau rounds, or an eight percent practical-ceiling gap can be policy defaults. They must remain configurable and should be calibrated for the noise of each workload.
+
+The final report should state why MOSAIC stopped.
+
+```text
+Stop reason
+performance_saturation
+
+Current best
+1.31x throughput
+
+Estimated practical range
+1.35x to 1.48x
+
+Largest improvement in the last four rounds
+0.8%
+
+Open lane
+framework dispatch changes with an estimated gain below 4%
+
+Recommendation
+ready for deployment review under the current workload envelope
+```
+
+This is a bounded evidence claim. It does not claim a global optimum across all code, hardware, or future software releases.
+
+### Give external harnesses finite tasks
+
+Hyperloom and GEAK should receive a bounded experiment contract rather than an instruction to optimize indefinitely. MOSAIC passes the baseline revision, workload matrix, bottleneck summary, estimated remaining opportunity, editable paths, GPU lease, time and GPU-hour budget, minimum gain, correctness gate, candidate limit, and stop condition.
+
+The external harness returns candidates and evidence. MOSAIC reruns the important tests, checks the full workload matrix, and decides whether to promote the candidate. This keeps specialist harnesses useful while leaving the final verdict with the system that owns the user’s constraints.
+
+### Make the report answer the practical questions
+
+The ceiling section of the HTML report should show:
+
+- the user instruction and the interpretation selected by MOSAIC
+- the baseline and its provenance
+- theoretical, calibrated, workload-specific, and empirical ceilings
+- the resource decomposition and overlap assumptions
+- the remaining opportunity by optimization lane
+- candidates tested, cost consumed, and measured gains
+- correctness and held-out workload results
+- the stop reason, confidence, and the cost of continuing
+
+A good report can say that the current candidate is the best measured result within a defined envelope. It can also say that the upper bound remains uncertain because the model loader, communication path, or workload distribution was unavailable for inspection.
 
 ## ROCm stack aggregation
 
@@ -434,6 +619,8 @@ report/
 ├── recipe-search.html
 ├── bringup.html
 ├── baseline.html
+├── contract.html
+├── ceiling.html
 ├── profile.html
 ├── config-search.html
 ├── framework-search.html
@@ -515,6 +702,7 @@ A future multi-tenant service will need a threat model, least-privilege runner, 
 - local model or user-supplied serving command
 - SGLang and vLLM serving paths
 - stack graph and `mosaic.lock`
+- optimization contract and performance ceiling estimator
 - recipe search and bring-up ladder
 - workload manifest and reproducible baseline
 - `torch.profiler` plus ROCm profiler integration

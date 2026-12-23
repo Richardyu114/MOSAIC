@@ -140,7 +140,8 @@ flowchart LR
     P --> M[记忆与产物索引]
     R --> K[兼容性图与锁文件]
     R --> E[Docker ROCm 框架与库]
-    D --> L[能力注册表]
+    D --> Z[性能模型与停止控制器]
+    Z --> L[能力注册表]
     L --> H[Hyperloom 适配器]
     L --> G[GEAK 适配器]
     L --> S[AMD Skills 适配器]
@@ -252,6 +253,190 @@ MOSAIC 按照明确顺序搜索来源。
 - 模型可以提出新的搜索方向，控制平面决定该方向是否符合预算和权限
 
 当 profile 不够明确时，指挥者可以允许发散式想法进入实验队列，并给它更低的置信度。这些想法仍然必须通过同样的证据门槛。
+
+
+## 开放式优化与性能上限
+
+用户可能只会给出一句模糊指令，例如“把这个 workload 跑起来，然后尽可能优化性能”。MOSAIC 需要把这句话转换成有限、可测量、由证据支持的搜索。开放式请求应当被理解为，在给定硬件、软件、工作负载、质量和资源约束下，寻找可以达到的性能前沿。
+
+### 把模糊指令转换成优化契约
+
+用户没有给出指标时，MOSAIC 根据工作负载形态推断默认目标。
+
+- 交互式服务优先保证正确性，然后关注 TTFT、TPOT 或 ITL、尾延迟，再在延迟约束下提升吞吐
+- 离线 batch 优先保证正确性，然后关注 tokens/s 或 samples/s、总完成时间和资源效率
+- 工作负载含义不明确时进入平衡模式，同时生成吞吐、延迟、显存、功耗和质量的 Pareto 候选
+
+默认契约会在第一个长时间任务前展示。任务只涉及只读检查、隔离工作区和低风险策略时，MOSAIC 可以继续运行而不反复询问。遇到模型边界缺失、破坏性主机修改、生产操作或互相冲突的重要目标时，系统才会暂停。
+
+契约包含目标、约束、基线来源、上限估计方法、预算和停止策略。
+
+```yaml
+objective:
+  mode: balanced
+  primary_metric: auto
+  secondary_metrics:
+    - p95_latency
+    - memory
+    - power
+
+constraints:
+  correctness: no_regression
+  quality: no_regression
+  production_changes: require_approval
+
+baseline:
+  source: auto_discovered
+  status: provisional
+
+ceiling:
+  method: hardware_plus_profile
+  confidence: low
+
+budget:
+  wall_time: auto
+  gpu_hours: auto
+  max_experiments: auto
+
+stop:
+  plateau_rounds: configurable
+  minimum_gain: configurable
+  practical_ceiling_gap: configurable
+```
+
+随着 MOSAIC 了解更多工作负载信息，契约会持续更新。任务可以从“上限置信度低”开始，先建立本地基线和机器校准结果，再通过多轮 held-out 验证提高置信度。
+
+### 建立分层的性能上限模型
+
+硬件规格可以提供初始边界，却无法说明一个模型实际能达到的性能。MOSAIC 应该把四种上限分开。
+
+| 上限层级 | 证据 | 用途 |
+| --- | --- | --- |
+| 硬件理论上限 | 峰值计算、HBM 带宽、xGMI、PCIe、NIC 和存储规格 | 排除不可能的目标 |
+| 校准硬件上限 | 当前栈上的 GEMM、内存、集合通信、启动和主机设备微基准 | 反映当前主机和软件版本 |
+| 工作负载上限 | 模型结构、精度、量化、请求形态、并行、KV cache 和通信模式 | 估算模型能够利用多少硬件能力 |
+| 经验前沿 | 工作负载矩阵中已经测量的候选方案 | 判断搜索是否进入平台期 |
+
+对于一个运行点，MOSAIC 可以先估算不同资源的时间下界。
+
+```text
+T_compute = workload FLOPs / effective compute throughput
+T_memory  = bytes moved / effective HBM bandwidth
+T_comm    = collective bytes / effective interconnect bandwidth
+            + collective startup latency
+T_io      = bytes read or written / effective I/O bandwidth
+            + I/O startup latency
+T_serial  = mandatory critical-path work
+```
+
+资源存在重叠时，理想下界更接近最大的强制性组成部分。
+
+```text
+T_ideal >= max(T_compute, T_memory, T_comm, T_io, T_serial)
+```
+
+实际模型需要使用 trace 生成的依赖图和重叠估计。直接把所有 kernel duration 相加会重复计算同一段 wall-clock 时间。模型加载 I/O 也应当与稳态 token 生成阶段分开。
+
+MOSAIC 应该报告区间和置信度，不给出看似精确的单点上限。
+
+```text
+硬件理论上限
+约为当前性能的 3.4 倍
+
+校准后的硬件上限
+约为当前性能的 2.1 倍
+
+结合当前模型结构和部署方式的实践区间
+约为当前性能的 1.35 到 1.55 倍
+
+已验证的最佳候选
+当前性能的 1.29 倍
+
+估计剩余可测空间
+约 5% 到 20%
+
+置信度
+中等
+```
+
+### 使用 Amdahl 方法给优化方向排序
+
+Profile 可以告诉 MOSAIC 每条路径占关键路径的比例。如果通信路径占总时间的 40%，某项改动可以让通信路径变成原来的四分之一，那么整体加速上限是：
+
+```text
+1 / (0.60 + 0.40 / 4) = 1.43x
+```
+
+每条候选路线都应带有当前占比、合理的改进倍数、估计端到端收益、实现成本、失败风险和验证成本。指挥者可以据此优先安排高价值实验，而不是只追逐局部最热的 kernel。
+
+对于并发服务，需要在每一个重要运行点重复计算。并发 4 下的结果不能代表并发 128 下的上限。MOSAIC 需要在并发、上下文长度、输出长度、吞吐和尾延迟之间维护 Pareto 前沿。
+
+### 把开放式循环分成三个阶段
+
+**探索阶段** 用于确认模型能否运行、主要瓶颈在哪里，以及哪些优化方向仍有明显空间。当低成本微基准能够减少不确定性时，即使它们没有直接带来很高的加速，也值得执行。
+
+**搜索阶段** 在隔离工作区运行实验卡片。卡片包含工作负载、当前基线、目标指标、瓶颈、假设、允许修改的文件、工具、GPU 与时间预算、正确性门槛、预期最小收益和回滚路径。
+
+**平台期判断阶段** 检查测量到的性能前沿是否已经趋于稳定。如果仍有高价值假设没有验证，搜索可以继续。如果下一项实验的预期价值低于成本，或者预算已经用完，搜索就应当停止。
+
+当瓶颈判断不确定时，指挥者可以使用信息价值来决定是否执行实验。一个能够区分内存压力和通信压力的短实验，即使直接加速不大，也可能值得运行。
+
+### 定义停止条件
+
+一次任务可以因为不同原因结束。
+
+- **性能平台期** 当前结果接近校准后的实践上限，同时没有仍然开放的高价值方向
+- **统计平台期** 最近的提升落在测量噪声范围内，或置信区间包含零
+- **资源耗尽** wall time、GPU hours、实验数量、能耗或 provider 预算已经用完
+- **风险停止** 正确性回归、显存溢出、模型边界消失，或候选改动需要批准
+- **能力停止** 当前模型或软件栈没有可安全调用的 harness 或原生适配器
+
+最小相对收益、连续三轮平台期、距离实践上限八个百分点等数值可以作为默认策略。它们必须可配置，并且应该根据不同工作负载的噪声水平校准。
+
+最终报告必须写清楚 MOSAIC 为什么停止。
+
+```text
+停止原因
+performance_saturation
+
+当前最佳结果
+吞吐达到基线的 1.31 倍
+
+估计实践区间
+基线的 1.35 到 1.48 倍
+
+最近四轮最大提升
+0.8%
+
+仍开放的方向
+框架 dispatch 改动，预计收益低于 4%
+
+建议
+在当前工作负载范围内进入部署评审
+```
+
+这是一条有范围的证据结论。它不代表在所有代码、硬件和未来软件版本上已经达到全局最优。
+
+### 给外部 harness 分配有限任务
+
+Hyperloom 和 GEAK 应该收到一份有限的实验契约，而不是“无限优化这个模型”的指令。MOSAIC 传递基线版本、工作负载矩阵、瓶颈总结、剩余空间估计、允许修改的路径、GPU lease、时间与 GPU hours 预算、最小收益、正确性门槛、候选数量和停止条件。
+
+外部 harness 返回候选和证据。MOSAIC 重新运行关键测试，检查完整工作负载矩阵，并决定是否提升候选。这样既能利用专业 harness，又能让最终判定保留在真正拥有用户约束的系统中。
+
+### 让报告回答实际问题
+
+HTML 报告中的上限章节应该展示：
+
+- 用户给出的原始指令，以及 MOSAIC 对它的解释
+- 基线及其来源
+- 理论、校准、工作负载和经验四种上限
+- 资源分解与重叠假设
+- 按优化方向划分的剩余空间
+- 已测试候选、消耗的成本和实际收益
+- 正确性与 held-out workload 结果
+- 停止原因、置信度和继续搜索的成本
+
+好的报告可以说，当前候选是在定义范围内测得的最佳结果。它也应该能够说明，如果模型 loader、通信路径或工作负载分布无法观察，上限估计仍然存在不确定性。
 
 ## ROCm 软件栈聚合
 
@@ -434,6 +619,8 @@ report/
 ├── recipe-search.html
 ├── bringup.html
 ├── baseline.html
+├── contract.html
+├── ceiling.html
 ├── profile.html
 ├── config-search.html
 ├── framework-search.html
@@ -515,6 +702,7 @@ MOSAIC 按私有运行方式设计。
 - 本地模型或用户提供的服务启动命令
 - SGLang 与 vLLM 服务路径
 - 栈图与 `mosaic.lock`
+- 优化契约与性能上限估计器
 - recipe 搜索和启动阶梯
 - 工作负载清单与可复现基线
 - `torch.profiler` 与 ROCm profiler 集成
