@@ -51,6 +51,8 @@ stop: {lane_plateau_rounds: 3, max_inconclusive_retests: 1}
 
 ## 1. ExperimentCard 明确动作
 
+[Director](../architecture/director.zh-CN.md) 在实验卡片的 `purpose` 字段标明目的。`diagnostic` 需要写出待区分的假设、所需观察和分支条件，结果只更新证据。`optimization` 需要一项可复现的改动和验收依据，执行成功才进入第 3、4 步。两种实验均占用任务预算。单次诊断不能作为候选晋级，也不计入平台期轮数。
+
 Director 提出动作，控制层填入由契约决定的版本、资源、门槛和回滚引用。适配器验证当前参数值和支持范围，Runner 不需要解释自然语言或接收模型生成的任意 shell 字符串。
 
 ```yaml
@@ -63,6 +65,7 @@ contract_ref: contract-01
 stack_lock_ref: stack-01
 workload_ref: workload-01
 benchmark_ref: replay-01
+purpose: optimization
 lane: scheduling
 hypothesis: 启用解码图回放可能降低短请求的逐步调度开销
 action:
@@ -88,7 +91,9 @@ rollback: {type: discard_workspace, restore_lock_ref: stack-01}
 
 ## 2. CandidateResult 记录执行事实
 
-`completed` 表示候选执行结束。Runner 封存配置差异和产物，记录服务实际生效的参数。外部工具的自测指标可以帮助决定复测顺序。
+`completed` 只表示动作执行完毕。诊断实验沿用 `CandidateResult` 记录尝试 ID、产物和消耗，`candidate_id` 为空。Director 根据观测为每个假设记录支持、削弱或证据不足，随后选择下一步。诊断不能更新当前最佳引用。
+
+优化实验还要封存配置差异和候选 ID，记录服务实际生效的参数。外部工具的自测指标可以帮助决定复测顺序。
 
 ```yaml
 schema_version: 1

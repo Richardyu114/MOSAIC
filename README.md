@@ -55,7 +55,7 @@ flowchart TB
     L --> H["CLI, reports and review"]
 ```
 
-The director ranks hypotheses. Policy checks turn each proposed change into a typed action with preconditions, a budget and a rollback plan. The runner owns processes, containers and GPU leases. It can execute approved native actions without additional model calls.
+The [director (design in Chinese)](docs/architecture/director.zh-CN.md) decides when to investigate a bottleneck, try a change, or request approval. Policy checks turn each proposed change into a typed action with preconditions, a budget and a rollback plan. The runner owns processes, containers and GPU leases. It can execute approved native actions without additional model calls.
 
 - A candidate that finishes still needs independent measurement. A missing P99 cannot be substituted with P95.
 - A plateau in one direction prompts a review of the others. Exhausting a budget says how far the search went. It gives no proof of a hardware limit.
