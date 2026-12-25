@@ -58,6 +58,26 @@ def test_ledger_stale_writer_cannot_revive_stopped_run(tmp_path: Path) -> None:
         ]
 
 
+def test_ledger_recovery_bumps_generation_blocking_previous_owner(tmp_path: Path) -> None:
+    db_path = tmp_path / "mosaic.db"
+    with RunLedger(db_path) as ledger:
+        ledger.create_run("run-rec")
+        r1 = ledger.transition_run("run-rec", RunState.RUNNING, phase="baseline")
+        assert r1.generation == 1
+
+        ledger.transition_run("run-rec", RunState.RECOVERING, phase="recover")
+        r2 = ledger.transition_run("run-rec", RunState.RUNNING, phase="baseline")
+        assert r2.generation == 2
+
+        with pytest.raises(StaleStateError, match="generation"):
+            ledger.transition_run(
+                "run-rec",
+                RunState.PAUSING,
+                expected_state=RunState.RUNNING,
+                expected_generation=1,
+            )
+
+
 def test_control_requests_reject_cross_run_reuse_and_handle_concurrency(tmp_path: Path) -> None:
     db_path = tmp_path / "mosaic.db"
     with RunLedger(db_path) as ledger:

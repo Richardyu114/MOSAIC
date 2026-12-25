@@ -17,20 +17,60 @@ from mosaic.runtime.capabilities import RuntimeSnapshot
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 
 
+def _is_relative_to(path: Path, other: Path) -> bool:
+    try:
+        path.relative_to(other)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_output_path(
+    out: Path,
+    *,
+    overwrite: bool,
+    protected_paths: list[Path],
+) -> None:
+    for protected in protected_paths:
+        resolved = protected.resolve()
+        if out == resolved or _is_relative_to(resolved, out):
+            raise ValueError(
+                f"Output directory '{out}' overlaps protected path '{resolved}'."
+            )
+
+    if out.exists():
+        if not out.is_dir():
+            raise FileExistsError(f"Output path exists and is not a directory: {out}")
+        if any(out.iterdir()) and not overwrite:
+            raise FileExistsError(
+                f"Output directory is not empty: {out}. "
+                "Choose a new directory or pass overwrite=True."
+            )
+
+
 def build_offline_report(
     ledger: RunLedger,
     run_id: str,
     output_dir: Path,
     *,
     snapshot: RuntimeSnapshot | None = None,
+    overwrite: bool = False,
 ) -> Path:
     """Render an offline HTML report atomically from a single SQLite read snapshot.
 
-    Uses the run's recorded runtime snapshot unless explicitly overridden by
-    `snapshot`. Renders into a fresh staging directory so leftover files from a
-    previous export can never enter `manifest.json`, and swaps into place so a
-    failed export preserves the prior report.
+    Refuses to write into an occupied directory unless `overwrite=True`. Even
+    when `overwrite=True`, only report-owned files (`index.html`, `manifest.json`,
+    and `data/{run,events,environment}.json`) are updated, so unrelated files in
+    `output_dir` are never deleted. Refuses output directories that overlap the
+    ledger database path.
     """
+    out = Path(output_dir).resolve()
+    _validate_output_path(
+        out,
+        overwrite=overwrite,
+        protected_paths=[ledger.db_path, ledger.db_path.parent],
+    )
+
     ledger_snapshot = ledger.read_snapshot(run_id)
     run = ledger_snapshot.run
     events = ledger_snapshot.events
@@ -45,12 +85,10 @@ def build_offline_report(
     )
     exported_at = datetime.now(timezone.utc).isoformat()
 
-    out = Path(output_dir).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     staging_root = Path(
         tempfile.mkdtemp(prefix=f".{out.name}.staging-", dir=str(out.parent))
     )
-    backup_dir: Path | None = None
 
     try:
         data_dir = staging_root / "data"
@@ -95,19 +133,26 @@ def build_offline_report(
 
         seal_artifact_dir(run_id, data_dir, staging_root / "manifest.json")
 
-        if out.exists():
-            backup_dir = out.parent / f".{out.name}.backup-{staging_root.name}"
-            out.rename(backup_dir)
-        try:
+        if not out.exists():
             staging_root.rename(out)
-        except BaseException:
-            if backup_dir is not None and backup_dir.exists() and not out.exists():
-                backup_dir.rename(out)
-            raise
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir)
+            return out / "index.html"
+
+        # Explicit overwrite of an existing directory: replace only report-owned files
+        # and remove stale environment.json if this export has none, leaving all
+        # unrelated user files untouched.
+        target_data = out / "data"
+        target_data.mkdir(parents=True, exist_ok=True)
+        for name in ("run.json", "events.json", "environment.json"):
+            staged = data_dir / name
+            dest = target_data / name
+            if staged.exists():
+                staged.replace(dest)
+            elif name == "environment.json" and dest.exists():
+                dest.unlink()
+
+        (staging_root / "index.html").replace(out / "index.html")
+        (staging_root / "manifest.json").replace(out / "manifest.json")
         return out / "index.html"
-    except BaseException:
+    finally:
         if staging_root.exists():
             shutil.rmtree(staging_root)
-        raise

@@ -103,8 +103,10 @@ def _inspect_workload_python(
     if workload_python is None:
         return control_exe, control_ver, _detect_local_frameworks(), warnings
 
-    selected = str(Path(workload_python))
-    if Path(selected).resolve() == Path(control_exe).resolve():
+    # Preserve symlinked venv paths: two venvs can share the same resolved base binary
+    # while having completely different pyvenv.cfg and site-packages.
+    selected = os.path.abspath(workload_python)
+    if selected == os.path.abspath(control_exe):
         return control_exe, control_ver, _detect_local_frameworks(), warnings
 
     out = run_cmd([selected, "-c", _METADATA_SNIPPET])

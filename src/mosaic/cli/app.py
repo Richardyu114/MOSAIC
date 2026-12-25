@@ -239,6 +239,11 @@ def report_export(
     ledger_path: Path = typer.Option(
         DEFAULT_LEDGER_PATH, "--ledger", help="Path to SQLite Run Ledger."
     ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Allow updating report-owned files in a non-empty output directory.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON result or error."),
 ) -> None:
     """Export an offline static HTML report from the run's recorded ledger snapshot."""
@@ -251,11 +256,19 @@ def report_export(
 
     with RunLedger(ledger_path) as ledger:
         try:
-            index_path = build_offline_report(ledger, run_id, output)
+            index_path = build_offline_report(
+                ledger, run_id, output, overwrite=overwrite
+            )
         except KeyError:
             _emit_error(
                 f"Run not found: {run_id}",
                 code="run_not_found",
+                json_output=json_output,
+            )
+        except (FileExistsError, ValueError) as exc:
+            _emit_error(
+                str(exc),
+                code="invalid_output_dir",
                 json_output=json_output,
             )
 

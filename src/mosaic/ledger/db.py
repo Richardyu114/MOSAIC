@@ -300,16 +300,22 @@ class RunLedger:
                 raise ValueError(f"Invalid transition: {current.value} -> {target.value}")
 
             new_phase = phase if phase is not None else row["phase"]
+            new_gen = (
+                current_gen + 1
+                if current == RunState.RECOVERING and target in {RunState.RUNNING, RunState.FINALIZING, RunState.AWAIT_APPROVAL}
+                else current_gen
+            )
             cursor = self._conn.execute(
                 """
                 UPDATE runs
                 SET state = ?, phase = ?, state_version = state_version + 1,
-                    stop_reason = ?, outcome = ?, updated_at = ?
+                    generation = ?, stop_reason = ?, outcome = ?, updated_at = ?
                 WHERE run_id = ? AND state = ? AND state_version = ? AND generation = ?
                 """,
                 (
                     target.value,
                     new_phase,
+                    new_gen,
                     stop_reason.value if stop_reason else None,
                     outcome.value if outcome else None,
                     now,
@@ -337,7 +343,7 @@ class RunLedger:
                             "to": target.value,
                             "phase": new_phase,
                             "state_version": current_version + 1,
-                            "generation": current_gen,
+                            "generation": new_gen,
                             "stop_reason": stop_reason.value if stop_reason else None,
                             "outcome": outcome.value if outcome else None,
                         }

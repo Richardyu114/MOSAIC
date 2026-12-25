@@ -113,6 +113,41 @@ def test_discover_runtime_queries_separate_workload_interpreter(tmp_path: Path) 
     assert snapshot.base.frameworks == {"sglang": "9.9.9"}
 
 
+def test_discover_runtime_two_real_symlinked_venvs_sharing_base_python(tmp_path: Path) -> None:
+    import venv
+
+    wl_venv = tmp_path / "wl-venv"
+    venv.create(wl_venv, symlinks=True, with_pip=False)
+    wl_python = wl_venv / "bin" / "python"
+
+    # Put fake sglang distribution metadata inside the workload venv only.
+    site_packages = next(wl_venv.glob("lib/python*/site-packages"))
+    dist_info = site_packages / "sglang-9.9.9.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: sglang\nVersion: 9.9.9\n",
+        encoding="utf-8",
+    )
+
+    control_snap = discover_runtime(
+        tmp_path,
+        skip_gpu_probes=True,
+        env={},
+        rocm_root=tmp_path / "missing-rocm",
+    )
+    wl_snap = discover_runtime(
+        tmp_path,
+        skip_gpu_probes=True,
+        workload_python=wl_python,
+        env={},
+        rocm_root=tmp_path / "missing-rocm",
+    )
+
+    assert wl_snap.base.workload_python_executable == str(wl_python)
+    assert wl_snap.base.frameworks.get("sglang") == "9.9.9"
+    assert wl_snap.fingerprint != control_snap.fingerprint
+
+
 def test_discover_runtime_skip_gpu_probes_never_runs_gpu_commands(tmp_path: Path) -> None:
     def fail_if_called(cmd: list[str]) -> CommandOutput:
         raise AssertionError(f"Should not execute GPU probes when skipped: {cmd}")

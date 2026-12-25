@@ -179,3 +179,42 @@ def test_verification_rejects_contradictory_pass_verdicts() -> None:
     errors = validate_verification_against_contract(missing_p99, contract)
     assert any("P99" in e for e in errors)
     assert any("long" in e for e in errors)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "null_p99",
+        "omit_primary_throughput",
+        "p99_spike_1600",
+        "p99_upper_bound_1_1",
+        "quality_drop_to_0_20",
+        "error_rate_0_80",
+        "paired_repeats_1",
+    ],
+)
+def test_contract_validation_rejects_single_field_violations(mutation: str) -> None:
+    import copy
+
+    blocks = _extract_doc_yaml_blocks()
+    contract = OptimizationContract.model_validate(blocks[1])
+    raw_verify = copy.deepcopy(blocks[4])
+
+    if mutation == "null_p99":
+        raw_verify["points"]["short"]["candidate"]["p99_latency_ms"] = None
+    elif mutation == "omit_primary_throughput":
+        raw_verify["points"]["short"]["candidate"].pop("output_tokens_per_second")
+    elif mutation == "p99_spike_1600":
+        raw_verify["points"]["short"]["candidate"]["p99_latency_ms"] = 1600
+    elif mutation == "p99_upper_bound_1_1":
+        raw_verify["points"]["short"]["p99_increase_upper_bound"] = 1.1
+    elif mutation == "quality_drop_to_0_20":
+        raw_verify["quality"]["candidate_score"] = 0.20
+    elif mutation == "error_rate_0_80":
+        raw_verify["points"]["short"]["candidate"]["error_rate"] = 0.80
+    elif mutation == "paired_repeats_1":
+        raw_verify["paired_repeats"] = 1
+
+    verify = VerificationResult.model_validate(raw_verify)
+    errors = validate_verification_against_contract(verify, contract)
+    assert errors, f"Expected contract violation for mutation '{mutation}'"

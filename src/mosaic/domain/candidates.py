@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -158,6 +159,13 @@ class VerificationResult(_StrictModel):
         return self
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
 def validate_verification_against_contract(
     verification: VerificationResult,
     contract: OptimizationContract,
@@ -175,6 +183,12 @@ def validate_verification_against_contract(
     if verification.status != VerificationStatus.PASSED:
         return errors
 
+    if verification.paired_repeats < contract.verification.paired_repeats:
+        errors.append(
+            f"Insufficient paired_repeats: expected >= {contract.verification.paired_repeats}, "
+            f"got {verification.paired_repeats}"
+        )
+
     if contract.constraints.correctness == "pass":
         q_ok = (
             verification.quality.correctness == "pass"
@@ -184,22 +198,96 @@ def validate_verification_against_contract(
         if not q_ok:
             errors.append("Contract requires correctness='pass' with recorded quality evidence.")
 
-    for point_id in contract.constraints.required_points:
+    if verification.quality is not None:
+        ref_q = verification.quality.reference_score
+        cand_q = verification.quality.candidate_score
+        if ref_q is not None or cand_q is not None:
+            ref_qf = _finite_number(ref_q)
+            cand_qf = _finite_number(cand_q)
+            if ref_qf is None or cand_qf is None:
+                errors.append("Quality scores must be finite numbers when provided.")
+            elif ref_qf - cand_qf > contract.constraints.max_quality_drop:
+                errors.append(
+                    f"Quality score drop {ref_qf - cand_qf:.4f} exceeds max_quality_drop "
+                    f"{contract.constraints.max_quality_drop:.4f}"
+                )
+
+    required_points = contract.constraints.required_points or list(verification.points.keys())
+    if not required_points:
+        errors.append("Verification has no workload points to validate.")
+
+    primary_metric = contract.objective.metric
+    primary_point = contract.objective.point
+
+    for point_id in required_points:
         point_data = verification.points.get(point_id)
-        if point_data is None:
+        if not isinstance(point_data, dict):
             errors.append(f"Missing required workload point: {point_id}")
             continue
+
+        ref = point_data.get("reference")
+        cand = point_data.get("candidate")
+        if not isinstance(ref, dict) or not isinstance(cand, dict):
+            errors.append(f"Missing reference/candidate metrics at point: {point_id}")
+            continue
+
+        if primary_point is None or point_id == primary_point:
+            ref_prim = _finite_number(ref.get(primary_metric))
+            cand_prim = _finite_number(cand.get(primary_metric))
+            if ref_prim is None or cand_prim is None or ref_prim <= 0:
+                errors.append(
+                    f"Missing or non-finite primary metric '{primary_metric}' at point: {point_id}"
+                )
+
+        if "error_rate" in cand:
+            err_rate = _finite_number(cand.get("error_rate"))
+            if err_rate is None:
+                errors.append(f"Non-finite error_rate at point: {point_id}")
+            elif err_rate > contract.constraints.max_error_rate:
+                errors.append(
+                    f"Error rate {err_rate:.4f} exceeds max_error_rate "
+                    f"{contract.constraints.max_error_rate:.4f} at point: {point_id}"
+                )
+        else:
+            errors.append(f"Missing required error_rate at point: {point_id}")
+
+        if "output_tokens_per_second" in ref or "output_tokens_per_second" in cand:
+            ref_tps = _finite_number(ref.get("output_tokens_per_second"))
+            cand_tps = _finite_number(cand.get("output_tokens_per_second"))
+            if ref_tps is None or cand_tps is None or ref_tps <= 0:
+                errors.append(f"Missing or invalid throughput at point: {point_id}")
+            else:
+                tps_drop = (ref_tps - cand_tps) / ref_tps
+                if tps_drop > contract.constraints.max_throughput_relative_drop:
+                    errors.append(
+                        f"Throughput drop {tps_drop:.4f} exceeds max_throughput_relative_drop "
+                        f"{contract.constraints.max_throughput_relative_drop:.4f} at point: {point_id}"
+                    )
+
         if contract.constraints.max_p99_latency_relative_increase is not None:
-            has_ref_p99 = (
-                isinstance(point_data.get("reference"), dict)
-                and "p99_latency_ms" in point_data["reference"]
-            )
-            has_cand_p99 = (
-                isinstance(point_data.get("candidate"), dict)
-                and "p99_latency_ms" in point_data["candidate"]
-            )
-            if not (has_ref_p99 and has_cand_p99):
-                errors.append(f"Missing required P99 latency metric at point: {point_id}")
+            max_inc = contract.constraints.max_p99_latency_relative_increase
+            ref_p99 = _finite_number(ref.get("p99_latency_ms"))
+            cand_p99 = _finite_number(cand.get("p99_latency_ms"))
+            if ref_p99 is None or cand_p99 is None or ref_p99 <= 0 or cand_p99 <= 0:
+                errors.append(
+                    f"Missing or non-finite required P99 latency metric at point: {point_id}"
+                )
+            else:
+                p99_inc = (cand_p99 - ref_p99) / ref_p99
+                if p99_inc > max_inc:
+                    errors.append(
+                        f"P99 latency increase {p99_inc:.4f} exceeds max_p99_latency_relative_increase "
+                        f"{max_inc:.4f} at point: {point_id}"
+                    )
+            if "p99_increase_upper_bound" in point_data:
+                ub = _finite_number(point_data.get("p99_increase_upper_bound"))
+                if ub is None:
+                    errors.append(f"Non-finite p99_increase_upper_bound at point: {point_id}")
+                elif ub > max_inc:
+                    errors.append(
+                        f"P99 upper bound {ub:.4f} exceeds max_p99_latency_relative_increase "
+                        f"{max_inc:.4f} at point: {point_id}"
+                    )
     return errors
 
 
