@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# MOSAIC runtime state
+.mosaic/
+report/
+*.db
+*.db-wal
+*.db-shm
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
