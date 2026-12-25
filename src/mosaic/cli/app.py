@@ -11,7 +11,7 @@ from rich.table import Table
 
 from mosaic import __version__
 from mosaic.ledger.db import RunLedger
-from mosaic.reports.builder import build_offline_report
+from mosaic.reports.builder import allocate_export_dir, build_offline_report
 from mosaic.runtime.discovery import discover_runtime
 
 app = typer.Typer(
@@ -235,18 +235,22 @@ def status(
 @report_app.command("export")
 def report_export(
     run_id: str = typer.Option(..., "--run", help="Run ID to export."),
-    output: Path = typer.Option(Path("report"), "--output", help="Output directory."),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        help="New output directory. Defaults to reports/<run_id>/export-NNN.",
+    ),
+    reports_root: Path = typer.Option(
+        Path("reports"),
+        "--reports-root",
+        help="Base directory used when allocating versioned export directories.",
+    ),
     ledger_path: Path = typer.Option(
         DEFAULT_LEDGER_PATH, "--ledger", help="Path to SQLite Run Ledger."
     ),
-    overwrite: bool = typer.Option(
-        False,
-        "--overwrite",
-        help="Allow updating report-owned files in a non-empty output directory.",
-    ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON result or error."),
 ) -> None:
-    """Export an offline static HTML report from the run's recorded ledger snapshot."""
+    """Export an immutable offline HTML report into a new directory."""
     if not ledger_path.exists():
         _emit_error(
             f"Ledger not found: {ledger_path}",
@@ -254,11 +258,10 @@ def report_export(
             json_output=json_output,
         )
 
+    target_dir = output if output is not None else allocate_export_dir(reports_root, run_id)
     with RunLedger(ledger_path) as ledger:
         try:
-            index_path = build_offline_report(
-                ledger, run_id, output, overwrite=overwrite
-            )
+            index_path = build_offline_report(ledger, run_id, target_dir)
         except KeyError:
             _emit_error(
                 f"Run not found: {run_id}",

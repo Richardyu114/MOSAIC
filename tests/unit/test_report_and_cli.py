@@ -1,4 +1,4 @@
-"""GPU-free unit tests for offline HTML reporting and CLI."""
+"""GPU-free unit tests for immutable versioned offline HTML reporting and CLI."""
 
 from __future__ import annotations
 
@@ -9,19 +9,15 @@ from typer.testing import CliRunner
 
 from mosaic.cli.app import app
 from mosaic.ledger import RunLedger
-from mosaic.reports import build_offline_report
+from mosaic.reports import allocate_export_dir, build_offline_report
 from mosaic.runtime import discover_runtime
 
 runner = CliRunner()
 
 
-def test_offline_report_rejects_occupied_dir_and_preserves_unrelated_files(tmp_path: Path) -> None:
+def test_versioned_exports_create_immutable_directories(tmp_path: Path) -> None:
     db_path = tmp_path / "mosaic.db"
-    out_dir = tmp_path / "report"
-    out_dir.mkdir()
-    sentinel = out_dir / "keep-me.txt"
-    sentinel.write_text("unrelated user note", encoding="utf-8")
-
+    reports_root = tmp_path / "reports"
     snapshot = discover_runtime(
         tmp_path,
         skip_gpu_probes=True,
@@ -31,10 +27,78 @@ def test_offline_report_rejects_occupied_dir_and_preserves_unrelated_files(tmp_p
         container_marker_exists=True,
     )
     with RunLedger(db_path) as ledger:
-        ledger.create_run("run-a", runtime_snapshot=snapshot)
-        ledger.append_event("run-a", "note", {"msg": "<script>alert(1)</script>"})
+        ledger.create_run("run-001", runtime_snapshot=snapshot)
+        ledger.append_event("run-001", "note", {"msg": "<script>alert(1)</script>"})
+        ledger.create_run("run-002", metadata={"env_fingerprint": "deadbeef"})
 
-        # Default export rejects non-empty directory and keeps sentinel + ledger intact.
+    res1 = runner.invoke(
+        app,
+        [
+            "report",
+            "export",
+            "--run",
+            "run-001",
+            "--ledger",
+            str(db_path),
+            "--reports-root",
+            str(reports_root),
+            "--json",
+        ],
+    )
+    assert res1.exit_code == 0
+    exp1 = Path(json.loads(res1.stdout)["report"]).parent
+    assert exp1 == (reports_root / "run-001" / "export-001").resolve()
+    html1 = (exp1 / "index.html").read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in html1
+    manifest1 = json.loads((exp1 / "manifest.json").read_text(encoding="utf-8"))
+    manifest_paths = {f["relative_path"] for f in manifest1["files"]}
+    assert "index.html" in manifest_paths
+    assert "data/environment.json" in manifest_paths
+
+    # User edits to export-001 remain untouched because the next export creates export-002.
+    (exp1 / "index.html").write_text(html1 + "\n<!-- user note -->\n", encoding="utf-8")
+    res2 = runner.invoke(
+        app,
+        [
+            "report",
+            "export",
+            "--run",
+            "run-001",
+            "--ledger",
+            str(db_path),
+            "--reports-root",
+            str(reports_root),
+            "--json",
+        ],
+    )
+    assert res2.exit_code == 0
+    exp2 = Path(json.loads(res2.stdout)["report"]).parent
+    assert exp2 == (reports_root / "run-001" / "export-002").resolve()
+    assert "<!-- user note -->" in (exp1 / "index.html").read_text(encoding="utf-8")
+
+    # Separate run starts at export-001 and legacy snapshotless run shows unknown fields.
+    exp_run2 = allocate_export_dir(reports_root, "run-002")
+    assert exp_run2 == reports_root / "run-002" / "export-001"
+    with RunLedger(db_path) as ledger:
+        build_offline_report(ledger, "run-002", exp_run2)
+    manifest2 = json.loads((exp_run2 / "manifest.json").read_text(encoding="utf-8"))
+    assert all(f["relative_path"] != "data/environment.json" for f in manifest2["files"])
+    html2 = (exp_run2 / "index.html").read_text(encoding="utf-8")
+    assert "deadbeef" in html2
+    assert "unknown" in html2
+
+
+def test_explicit_non_empty_or_overlapping_output_is_rejected(tmp_path: Path) -> None:
+    db_path = tmp_path / "mosaic.db"
+    out_dir = tmp_path / "existing"
+    (out_dir / "data").mkdir(parents=True)
+    html_file = out_dir / "index.html"
+    manifest_file = out_dir / "manifest.json"
+    html_file.write_text("<html>user page</html>", encoding="utf-8")
+    manifest_file.write_text('{"run_id": "not-mosaic"}', encoding="utf-8")
+
+    with RunLedger(db_path) as ledger:
+        ledger.create_run("run-a")
         res = runner.invoke(
             app,
             [
@@ -51,106 +115,15 @@ def test_offline_report_rejects_occupied_dir_and_preserves_unrelated_files(tmp_p
         )
         assert res.exit_code == 1
         assert json.loads(res.stdout)["code"] == "invalid_output_dir"
-        assert sentinel.read_text(encoding="utf-8") == "unrelated user note"
-        assert db_path.exists()
+        assert html_file.read_text(encoding="utf-8") == "<html>user page</html>"
+        assert manifest_file.read_text(encoding="utf-8") == '{"run_id": "not-mosaic"}'
 
-        # Overlapping ledger directory is rejected even with overwrite=True.
+        # Overlapping ledger directory is rejected.
         try:
-            build_offline_report(ledger, "run-a", tmp_path, overwrite=True)
+            build_offline_report(ledger, "run-a", tmp_path)
             raise AssertionError("Expected ValueError for overlapping output path")
         except ValueError:
             pass
-
-        # Fresh export to a clean directory succeeds and establishes a MOSAIC manifest.
-        fresh_dir = tmp_path / "fresh-report"
-        index_a = build_offline_report(ledger, "run-a", fresh_dir)
-        html_a = index_a.read_text(encoding="utf-8")
-        assert "<script>alert(1)</script>" not in html_a
-        manifest_a = json.loads((fresh_dir / "manifest.json").read_text(encoding="utf-8"))
-        assert any(f["relative_path"] == "environment.json" for f in manifest_a["files"])
-
-        # Add an unrelated file next to the valid MOSAIC report.
-        extra_note = fresh_dir / "keep-me.txt"
-        extra_note.write_text("unrelated user note", encoding="utf-8")
-
-        # Exporting run-b (with no runtime_snapshot) with overwrite removes stale
-        # owned environment.json while keeping the unrelated note intact.
-        ledger.create_run("run-b", metadata={"env_fingerprint": "deadbeef"})
-        build_offline_report(ledger, "run-b", fresh_dir, overwrite=True)
-        manifest_b = json.loads((fresh_dir / "manifest.json").read_text(encoding="utf-8"))
-        assert all(f["relative_path"] != "environment.json" for f in manifest_b["files"])
-        assert not (fresh_dir / "data" / "environment.json").exists()
-        assert extra_note.read_text(encoding="utf-8") == "unrelated user note"
-        html_b = (fresh_dir / "index.html").read_text(encoding="utf-8")
-        assert "deadbeef" in html_b
-        assert "unknown" in html_b
-
-
-def test_overwrite_refuses_non_mosaic_html_and_environment_json(tmp_path: Path) -> None:
-    db_path = tmp_path / "mosaic.db"
-    out_dir = tmp_path / "unrelated"
-    (out_dir / "data").mkdir(parents=True)
-    html_file = out_dir / "index.html"
-    env_file = out_dir / "data" / "environment.json"
-    html_file.write_text("<html>user site</html>", encoding="utf-8")
-    env_file.write_text('{"custom": true}', encoding="utf-8")
-
-    with RunLedger(db_path) as ledger:
-        ledger.create_run("run-legacy", metadata={"env_fingerprint": "abcd"})
-        try:
-            build_offline_report(ledger, "run-legacy", out_dir, overwrite=True)
-            raise AssertionError("Expected FileExistsError without prior MOSAIC manifest")
-        except FileExistsError:
-            pass
-
-    assert html_file.read_text(encoding="utf-8") == "<html>user site</html>"
-    assert env_file.read_text(encoding="utf-8") == '{"custom": true}'
-
-
-def test_failed_overwrite_restores_previous_report_byte_for_byte(
-    tmp_path: Path, monkeypatch
-) -> None:
-    db_path = tmp_path / "mosaic.db"
-    out_dir = tmp_path / "report"
-    snapshot = discover_runtime(
-        tmp_path,
-        skip_gpu_probes=True,
-        env={},
-        rocm_root=tmp_path / "no-rocm",
-        frameworks={},
-        container_marker_exists=True,
-    )
-    with RunLedger(db_path) as ledger:
-        ledger.create_run("run-a", runtime_snapshot=snapshot)
-        ledger.create_run("run-b", metadata={"env_fingerprint": "bbbb"})
-        build_offline_report(ledger, "run-a", out_dir)
-
-        before = {
-            p.relative_to(out_dir).as_posix(): p.read_bytes()
-            for p in sorted(out_dir.rglob("*"))
-            if p.is_file()
-        }
-
-        real_replace = Path.replace
-
-        def fail_on_index(self: Path, target: Path):
-            if target.name == "index.html" and target.parent == out_dir.resolve():
-                raise OSError("Simulated I/O error replacing index.html")
-            return real_replace(self, target)
-
-        monkeypatch.setattr(Path, "replace", fail_on_index)
-        try:
-            build_offline_report(ledger, "run-b", out_dir, overwrite=True)
-            raise AssertionError("Expected OSError during simulated publish failure")
-        except OSError:
-            pass
-
-        after = {
-            p.relative_to(out_dir).as_posix(): p.read_bytes()
-            for p in sorted(out_dir.rglob("*"))
-            if p.is_file()
-        }
-        assert after == before
 
 
 def test_report_export_preserves_recorded_env_after_env_change(
@@ -158,7 +131,7 @@ def test_report_export_preserves_recorded_env_after_env_change(
 ) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
-    report_dir = tmp_path / "report"
+    report_dir = tmp_path / "custom-report"
     ledger_path = ws / ".mosaic" / "mosaic.db"
 
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0,1,2,3")

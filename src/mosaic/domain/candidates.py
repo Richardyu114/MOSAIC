@@ -220,10 +220,10 @@ def validate_verification_against_contract(
                 )
 
     required_points = list(dict.fromkeys(contract.constraints.required_points))
-    if contract.objective.point is not None and contract.objective.point not in required_points:
-        required_points.append(contract.objective.point)
     if not required_points:
         required_points = list(verification.points.keys())
+    if contract.objective.point is not None and contract.objective.point not in required_points:
+        required_points.append(contract.objective.point)
     if not required_points:
         errors.append("Verification has no workload points to validate.")
 

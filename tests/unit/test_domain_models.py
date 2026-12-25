@@ -232,3 +232,42 @@ def test_contract_validation_rejects_single_field_violations(mutation: str) -> N
     verify = VerificationResult.model_validate(raw_verify)
     errors = validate_verification_against_contract(verify, contract)
     assert errors, f"Expected contract violation for mutation '{mutation}'"
+
+
+@pytest.mark.parametrize("required_mode", ["omitted", "empty", "explicit_long_only"])
+def test_required_points_fallback_preserves_observed_points(required_mode: str) -> None:
+    import copy
+
+    blocks = _extract_doc_yaml_blocks()
+    raw_contract = copy.deepcopy(blocks[1])
+    raw_verify = copy.deepcopy(blocks[4])
+
+    if required_mode == "omitted":
+        raw_contract["constraints"].pop("required_points", None)
+    elif required_mode == "empty":
+        raw_contract["constraints"]["required_points"] = []
+    elif required_mode == "explicit_long_only":
+        raw_contract["constraints"]["required_points"] = ["long"]
+
+    contract = OptimizationContract.model_validate(raw_contract)
+    assert contract.objective.point == "short"
+
+    # Regression on long point must still be caught in all three modes.
+    raw_verify["points"]["long"]["candidate"]["error_rate"] = 0.8
+    verify = VerificationResult.model_validate(raw_verify)
+    errors = validate_verification_against_contract(verify, contract)
+    assert any("Error rate" in e and "long" in e for e in errors)
+
+
+def test_explicit_required_points_subset_allows_unlisted_point() -> None:
+    import copy
+
+    blocks = _extract_doc_yaml_blocks()
+    raw_contract = copy.deepcopy(blocks[1])
+    raw_verify = copy.deepcopy(blocks[4])
+
+    raw_contract["constraints"]["required_points"] = ["short"]
+    contract = OptimizationContract.model_validate(raw_contract)
+    raw_verify["points"]["long"]["candidate"]["error_rate"] = 0.8
+    verify = VerificationResult.model_validate(raw_verify)
+    assert validate_verification_against_contract(verify, contract) == []
