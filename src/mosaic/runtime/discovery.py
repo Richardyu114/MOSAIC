@@ -1,0 +1,328 @@
+"""Read-only in-container runtime discovery.
+
+Separates control and workload interpreters, management inventory from runtime
+device visibility, and tool presence from verified authorized capabilities.
+"""
+
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from mosaic.domain.states import CapabilityStatus
+from mosaic.runtime.capabilities import (
+    BaseEnvInfo,
+    CapabilitiesInfo,
+    DeviceInfo,
+    PolicyInfo,
+    RuntimeSnapshot,
+    WorkspaceInfo,
+)
+from mosaic.runtime.fingerprint import compute_env_fingerprint
+
+_FRAMEWORK_PACKAGES = ("torch", "triton", "sglang", "vllm", "aiter")
+_VISIBILITY_ENV_VARS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
+_METADATA_SNIPPET = (
+    "import importlib.metadata, json, platform, sys; "
+    f"pkgs = {_FRAMEWORK_PACKAGES!r}; "
+    "found = {}; "
+    "\nfor p in pkgs:\n"
+    "    try:\n"
+    "        found[p] = importlib.metadata.version(p)\n"
+    "    except importlib.metadata.PackageNotFoundError:\n"
+    "        pass\n"
+    "print(json.dumps({'python_version': platform.python_version(), "
+    "'python_executable': sys.executable, 'frameworks': found}))"
+)
+
+
+@dataclass(frozen=True)
+class CommandOutput:
+    returncode: int
+    stdout: str
+    stderr: str = ""
+
+
+CommandRunner = Callable[[list[str]], CommandOutput]
+
+
+def _default_command_runner(cmd: list[str]) -> CommandOutput:
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return CommandOutput(proc.returncode, proc.stdout, proc.stderr)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return CommandOutput(127, "", str(exc))
+
+
+def _default_which(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def _detect_rocm_version(rocm_root: Path) -> str | None:
+    for candidate in (rocm_root / ".info" / "version", rocm_root / ".info" / "version-dev"):
+        if candidate.is_file():
+            text = candidate.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return text.splitlines()[0]
+    return None
+
+
+def _detect_local_frameworks() -> dict[str, str]:
+    found: dict[str, str] = {}
+    for pkg in _FRAMEWORK_PACKAGES:
+        try:
+            found[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return found
+
+
+def _inspect_workload_python(
+    workload_python: str | None,
+    run_cmd: CommandRunner,
+) -> tuple[str, str, dict[str, str], list[str]]:
+    """Inspect package metadata using the selected workload Python interpreter."""
+    control_exe = sys.executable
+    control_ver = platform.python_version()
+    warnings: list[str] = []
+
+    if workload_python is None:
+        return control_exe, control_ver, _detect_local_frameworks(), warnings
+
+    # Preserve symlinked venv paths: two venvs can share the same resolved base binary
+    # while having completely different pyvenv.cfg and site-packages.
+    selected = os.path.abspath(workload_python)
+    if selected == os.path.abspath(control_exe):
+        return control_exe, control_ver, _detect_local_frameworks(), warnings
+
+    out = run_cmd([selected, "-c", _METADATA_SNIPPET])
+    if out.returncode != 0:
+        warnings.append(
+            f"Failed to inspect workload interpreter '{selected}' (rc={out.returncode}); "
+            "framework versions are unknown."
+        )
+        return selected, "unknown", {}, warnings
+
+    try:
+        payload = json.loads(out.stdout)
+        return (
+            str(payload.get("python_executable", selected)),
+            str(payload.get("python_version", "unknown")),
+            {str(k): str(v) for k, v in dict(payload.get("frameworks", {})).items()},
+            warnings,
+        )
+    except (json.JSONDecodeError, TypeError, ValueError):
+        warnings.append(
+            f"Invalid metadata response from workload interpreter '{selected}'; "
+            "framework versions are unknown."
+        )
+        return selected, "unknown", {}, warnings
+
+
+def _parse_visibility_hints(env: Mapping[str, str]) -> dict[str, list[str]]:
+    hints: dict[str, list[str]] = {}
+    for key in _VISIBILITY_ENV_VARS:
+        raw = env.get(key)
+        if raw is not None and raw.strip() != "":
+            hints[key] = [t.strip() for t in raw.split(",") if t.strip()]
+    return hints
+
+
+def _parse_rocminfo_arch(stdout: str) -> list[str]:
+    archs: set[str] = set()
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Name:") and "gfx" in stripped:
+            for part in stripped.split():
+                if part.startswith("gfx"):
+                    archs.add(part)
+    return sorted(archs)
+
+
+def _parse_amd_smi_uuids(stdout: str) -> list[str]:
+    uuids: list[str] = []
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if "UUID" in stripped and ":" in stripped:
+            value = stripped.split(":", 1)[1].strip()
+            if value:
+                uuids.append(value)
+    return uuids
+
+
+def discover_runtime(
+    workspace_path: str | Path = ".",
+    *,
+    skip_gpu_probes: bool = False,
+    workload_python: str | Path | None = None,
+    command_runner: CommandRunner | None = None,
+    which: Callable[[str], str | None] = _default_which,
+    env: Mapping[str, str] | None = None,
+    rocm_root: Path = Path("/opt/rocm"),
+    frameworks: dict[str, str] | None = None,
+    container_marker_exists: bool | None = None,
+) -> RuntimeSnapshot:
+    """Inspect the current container environment without mutating anything."""
+    run_cmd = command_runner or _default_command_runner
+    env_map = env if env is not None else os.environ
+    ws = Path(workspace_path).resolve()
+
+    container_detected = (
+        container_marker_exists
+        if container_marker_exists is not None
+        else (Path("/.dockerenv").exists() or Path("/run/.containerenv").exists())
+    )
+
+    warnings: list[str] = []
+    if env_map.get("DOCKER_HOST") or Path("/var/run/docker.sock").exists():
+        warnings.append(
+            "Docker control interface detected; MOSAIC v0.1 stays strictly in-container "
+            "and forbids host or container management."
+        )
+
+    rocm_version = _detect_rocm_version(rocm_root)
+    rocm_status = (
+        CapabilityStatus.AVAILABLE
+        if (rocm_version is not None or rocm_root.exists())
+        else CapabilityStatus.UNKNOWN
+    )
+
+    control_exe = sys.executable
+    control_ver = platform.python_version()
+    if frameworks is not None:
+        wl_exe = str(workload_python) if workload_python is not None else control_exe
+        wl_ver = "unknown" if workload_python is not None and str(workload_python) != control_exe else control_ver
+        installed_frameworks = dict(frameworks)
+    else:
+        wl_exe, wl_ver, installed_frameworks, wl_warnings = _inspect_workload_python(
+            str(workload_python) if workload_python is not None else None,
+            run_cmd,
+        )
+        warnings.extend(wl_warnings)
+
+    visibility_hints = _parse_visibility_hints(env_map)
+    if len(visibility_hints) > 1:
+        warnings.append(
+            f"Multiple device visibility masks set ({', '.join(sorted(visibility_hints))}); "
+            "effective runtime visibility requires in-interpreter verification."
+        )
+
+    device_info = DeviceInfo(
+        visibility_hints=visibility_hints,
+        visibility_verified=False,
+        gpu_smoke="skipped" if skip_gpu_probes else "pending",
+    )
+
+    if skip_gpu_probes:
+        warnings.append("GPU probes skipped (--no-gpu-probes); device state is unverified.")
+    else:
+        if which("rocminfo"):
+            out = run_cmd(["rocminfo"])
+            if out.returncode == 0:
+                device_info.arch = _parse_rocminfo_arch(out.stdout)
+            else:
+                warnings.append(f"rocminfo exited with code {out.returncode}")
+        if which("amd-smi"):
+            out = run_cmd(["amd-smi", "static", "--asic"])
+            if out.returncode == 0:
+                uuids = _parse_amd_smi_uuids(out.stdout)
+                if uuids:
+                    device_info.uuids = uuids
+                    device_info.inventory_count = len(uuids)
+            else:
+                warnings.append(f"amd-smi exited with code {out.returncode}")
+
+    if (
+        device_info.inventory_count is not None
+        and visibility_hints
+        and any(len(mask) != device_info.inventory_count for mask in visibility_hints.values())
+    ):
+        warnings.append(
+            "Device visibility mask differs from management inventory count; "
+            "keeping inventory_count separate from runtime visibility."
+        )
+
+    tools_present = {
+        "uv": bool(which("uv")),
+        "pip": bool(which("pip") or which("pip3")),
+        "systemctl": bool(which("systemctl")),
+        "hipcc": bool(which("hipcc")),
+        "rocprofv3": bool(which("rocprofv3")),
+        "rocprof-compute": bool(which("rocprof-compute")),
+        "rocprof": bool(which("rocprof")),
+    }
+
+    hip_compiler = (
+        CapabilityStatus.AVAILABLE if tools_present["hipcc"] else CapabilityStatus.UNAVAILABLE
+    )
+    rocm_profiler = (
+        CapabilityStatus.AVAILABLE
+        if (
+            tools_present["rocprofv3"]
+            or tools_present["rocprof-compute"]
+            or tools_present["rocprof"]
+        )
+        else CapabilityStatus.UNAVAILABLE
+    )
+    torch_profiler = (
+        CapabilityStatus.AVAILABLE
+        if "torch" in installed_frameworks
+        else CapabilityStatus.UNKNOWN
+    )
+    # Tool presence alone does not verify install permission or supervisor support.
+    package_install = (
+        CapabilityStatus.UNKNOWN
+        if (tools_present["uv"] or tools_present["pip"])
+        else CapabilityStatus.UNAVAILABLE
+    )
+    detached_worker = CapabilityStatus.UNKNOWN
+
+    writable = ws.exists() and os.access(ws, os.W_OK)
+    snapshot = RuntimeSnapshot(
+        container_detected=container_detected,
+        devices=device_info,
+        base=BaseEnvInfo(
+            os=f"{platform.system()} {platform.release()}",
+            python_version=control_ver,
+            python_executable=control_exe,
+            workload_python_version=wl_ver,
+            workload_python_executable=wl_exe,
+            rocm_userspace=rocm_status,
+            rocm_version=rocm_version,
+            frameworks=installed_frameworks,
+        ),
+        workspace=WorkspaceInfo(
+            path=str(ws),
+            exists=ws.exists(),
+            writable=writable,
+            persistence="unknown",
+        ),
+        capabilities=CapabilitiesInfo(
+            local_process=CapabilityStatus.AVAILABLE,
+            package_install=package_install,
+            hip_compiler=hip_compiler,
+            torch_profiler=torch_profiler,
+            rocm_profiler=rocm_profiler,
+            hardware_counters=CapabilityStatus.UNKNOWN,
+            detached_worker=detached_worker,
+            tools_present=tools_present,
+        ),
+        policy=PolicyInfo(),
+        warnings=warnings,
+    )
+    snapshot.fingerprint = compute_env_fingerprint(snapshot)
+    return snapshot

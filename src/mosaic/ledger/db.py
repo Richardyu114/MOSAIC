@@ -1,0 +1,488 @@
+"""SQLite Run Ledger for run state, monotonic events, artifacts, and control requests."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from mosaic.domain.states import RunOutcome, RunState, StopReason, can_transition
+from mosaic.runtime.capabilities import RuntimeSnapshot
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class StaleStateError(ValueError):
+    """Raised when a run state transition loses an optimistic concurrency check."""
+
+
+class ControlRequestConflictError(ValueError):
+    """Raised when a request_id is reused for a different run_id or action."""
+
+
+class RunRecord(BaseModel):
+    run_id: str
+    state: RunState
+    phase: str
+    generation: int
+    state_version: int = 1
+    stop_reason: StopReason | None = None
+    outcome: RunOutcome | None = None
+    created_at: str
+    updated_at: str
+    metadata: dict[str, Any]
+
+
+class LedgerSnapshot(BaseModel):
+    """Consistent single-transaction view of a run, its recorded environment, and events."""
+
+    run: RunRecord
+    runtime_snapshot: RuntimeSnapshot | None = None
+    events: list[dict[str, Any]]
+    last_event_seq: int = 0
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1,
+    state_version INTEGER NOT NULL DEFAULT 1,
+    stop_reason TEXT,
+    outcome TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    runtime_snapshot_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS control_requests (
+    request_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    expected_state TEXT,
+    status TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(run_id)
+);
+"""
+
+
+def _row_to_run(row: sqlite3.Row) -> RunRecord:
+    keys = row.keys()
+    return RunRecord(
+        run_id=row["run_id"],
+        state=RunState(row["state"]),
+        phase=row["phase"],
+        generation=row["generation"],
+        state_version=row["state_version"] if "state_version" in keys else 1,
+        stop_reason=StopReason(row["stop_reason"]) if row["stop_reason"] else None,
+        outcome=RunOutcome(row["outcome"]) if row["outcome"] else None,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        metadata=json.loads(row["metadata_json"]),
+    )
+
+
+class RunLedger:
+    """Single-project SQLite ledger with explicit transactional concurrency guards."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # isolation_level=None gives explicit control over BEGIN / BEGIN IMMEDIATE / COMMIT.
+        self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON;")
+        self._conn.execute("PRAGMA busy_timeout = 5000;")
+        self._conn.executescript(SCHEMA_SQL)
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()
+        }
+        if "state_version" not in cols:
+            self._conn.execute(
+                "ALTER TABLE runs ADD COLUMN state_version INTEGER NOT NULL DEFAULT 1"
+            )
+        if "runtime_snapshot_json" not in cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN runtime_snapshot_json TEXT")
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> RunLedger:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def create_run(
+        self,
+        run_id: str,
+        *,
+        phase: str = "intake",
+        metadata: dict[str, Any] | None = None,
+        runtime_snapshot: RuntimeSnapshot | None = None,
+    ) -> RunRecord:
+        now = _utc_now_iso()
+        meta = dict(metadata or {})
+        snapshot_json = (
+            json.dumps(runtime_snapshot.model_dump(mode="json"), ensure_ascii=False)
+            if runtime_snapshot is not None
+            else None
+        )
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, state, phase, generation, state_version,
+                    created_at, updated_at, metadata_json, runtime_snapshot_json
+                )
+                VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    RunState.PLANNED.value,
+                    phase,
+                    now,
+                    now,
+                    json.dumps(meta),
+                    snapshot_json,
+                ),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO events (run_id, event_type, timestamp, payload_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (run_id, "run_created", now, json.dumps({"phase": phase})),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        return self.get_run(run_id)
+
+    def get_run(self, run_id: str) -> RunRecord:
+        row = self._conn.execute(
+            "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Run not found: {run_id}")
+        return _row_to_run(row)
+
+    def list_runs(self) -> list[RunRecord]:
+        rows = self._conn.execute(
+            "SELECT * FROM runs ORDER BY created_at DESC"
+        ).fetchall()
+        return [_row_to_run(row) for row in rows]
+
+    def read_snapshot(self, run_id: str) -> LedgerSnapshot:
+        """Read run, recorded runtime snapshot, and events inside one read transaction."""
+        self._conn.execute("BEGIN")
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Run not found: {run_id}")
+            run = _row_to_run(row)
+            raw_snap = (
+                row["runtime_snapshot_json"]
+                if "runtime_snapshot_json" in row.keys()
+                else None
+            )
+            runtime_snapshot = (
+                RuntimeSnapshot.model_validate_json(raw_snap) if raw_snap else None
+            )
+            event_rows = self._conn.execute(
+                """
+                SELECT seq, run_id, event_type, timestamp, payload_json
+                FROM events
+                WHERE run_id = ?
+                ORDER BY seq ASC
+                """,
+                (run_id,),
+            ).fetchall()
+            events = [
+                {
+                    "seq": er["seq"],
+                    "run_id": er["run_id"],
+                    "event_type": er["event_type"],
+                    "timestamp": er["timestamp"],
+                    "payload": json.loads(er["payload_json"]),
+                }
+                for er in event_rows
+            ]
+            last_seq = events[-1]["seq"] if events else 0
+            self._conn.execute("COMMIT")
+            return LedgerSnapshot(
+                run=run,
+                runtime_snapshot=runtime_snapshot,
+                events=events,
+                last_event_seq=last_seq,
+            )
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def transition_run(
+        self,
+        run_id: str,
+        target: RunState,
+        *,
+        phase: str | None = None,
+        stop_reason: StopReason | None = None,
+        outcome: RunOutcome | None = None,
+        expected_state: RunState | None = None,
+        expected_version: int | None = None,
+        expected_generation: int | None = None,
+    ) -> RunRecord:
+        now = _utc_now_iso()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT state, phase, state_version, generation FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Run not found: {run_id}")
+
+            current = RunState(row["state"])
+            current_version = int(row["state_version"])
+            current_gen = int(row["generation"])
+
+            if expected_state is not None and current != expected_state:
+                raise StaleStateError(
+                    f"Stale state for {run_id}: expected {expected_state.value}, got {current.value}"
+                )
+            if expected_version is not None and current_version != expected_version:
+                raise StaleStateError(
+                    f"Stale state_version for {run_id}: expected {expected_version}, got {current_version}"
+                )
+            if expected_generation is not None and current_gen != expected_generation:
+                raise StaleStateError(
+                    f"Stale generation for {run_id}: expected {expected_generation}, got {current_gen}"
+                )
+
+            if not can_transition(current, target):
+                raise ValueError(f"Invalid transition: {current.value} -> {target.value}")
+
+            new_phase = phase if phase is not None else row["phase"]
+            new_gen = (
+                current_gen + 1
+                if current == RunState.RECOVERING and target in {RunState.RUNNING, RunState.FINALIZING, RunState.AWAIT_APPROVAL}
+                else current_gen
+            )
+            cursor = self._conn.execute(
+                """
+                UPDATE runs
+                SET state = ?, phase = ?, state_version = state_version + 1,
+                    generation = ?, stop_reason = ?, outcome = ?, updated_at = ?
+                WHERE run_id = ? AND state = ? AND state_version = ? AND generation = ?
+                """,
+                (
+                    target.value,
+                    new_phase,
+                    new_gen,
+                    stop_reason.value if stop_reason else None,
+                    outcome.value if outcome else None,
+                    now,
+                    run_id,
+                    current.value,
+                    current_version,
+                    current_gen,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StaleStateError(f"Concurrent modification detected for {run_id}")
+
+            self._conn.execute(
+                """
+                INSERT INTO events (run_id, event_type, timestamp, payload_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    "state_changed",
+                    now,
+                    json.dumps(
+                        {
+                            "from": current.value,
+                            "to": target.value,
+                            "phase": new_phase,
+                            "state_version": current_version + 1,
+                            "generation": new_gen,
+                            "stop_reason": stop_reason.value if stop_reason else None,
+                            "outcome": outcome.value if outcome else None,
+                        }
+                    ),
+                ),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        return self.get_run(run_id)
+
+    def append_event(
+        self, run_id: str, event_type: str, payload: dict[str, Any] | None = None
+    ) -> int:
+        now = _utc_now_iso()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO events (run_id, event_type, timestamp, payload_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (run_id, event_type, now, json.dumps(payload or {})),
+            )
+            seq = int(cursor.lastrowid)
+            self._conn.execute("COMMIT")
+            return seq
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def list_events(self, run_id: str, *, after_seq: int = 0) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT seq, run_id, event_type, timestamp, payload_json
+            FROM events
+            WHERE run_id = ? AND seq > ?
+            ORDER BY seq ASC
+            """,
+            (run_id, after_seq),
+        ).fetchall()
+        return [
+            {
+                "seq": row["seq"],
+                "run_id": row["run_id"],
+                "event_type": row["event_type"],
+                "timestamp": row["timestamp"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in rows
+        ]
+
+    def record_artifact(
+        self, run_id: str, relative_path: str, sha256: str, size_bytes: int
+    ) -> None:
+        now = _utc_now_iso()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO artifacts (run_id, relative_path, sha256, size_bytes, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (run_id, relative_path, sha256, size_bytes, now),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def submit_control_request(
+        self,
+        request_id: str,
+        run_id: str,
+        action: str,
+        *,
+        expected_state: RunState | None = None,
+    ) -> dict[str, Any]:
+        """Atomically reserve request_id, return stored result on equivalent retry,
+        and reject reuse with a different run_id or action.
+        """
+        now = _utc_now_iso()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self._conn.execute(
+                "SELECT run_id, action, result_json FROM control_requests WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing["run_id"] != run_id or existing["action"] != action:
+                    raise ControlRequestConflictError(
+                        f"request_id '{request_id}' was already used for "
+                        f"run='{existing['run_id']}', action='{existing['action']}'"
+                    )
+                result = json.loads(existing["result_json"])
+                self._conn.execute("COMMIT")
+                return result
+
+            run_row = self._conn.execute(
+                "SELECT state FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if run_row is None:
+                raise KeyError(f"Run not found: {run_id}")
+
+            actual_state = run_row["state"]
+            if expected_state is not None and actual_state != expected_state.value:
+                result = {
+                    "request_id": request_id,
+                    "status": "stale",
+                    "expected_state": expected_state.value,
+                    "actual_state": actual_state,
+                }
+            else:
+                result = {
+                    "request_id": request_id,
+                    "status": "accepted",
+                    "action": action,
+                    "state": actual_state,
+                }
+
+            self._conn.execute(
+                """
+                INSERT INTO control_requests
+                    (request_id, run_id, action, expected_state, status, result_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    request_id,
+                    run_id,
+                    action,
+                    expected_state.value if expected_state else None,
+                    result["status"],
+                    json.dumps(result),
+                    now,
+                ),
+            )
+            self._conn.execute("COMMIT")
+            return result
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
