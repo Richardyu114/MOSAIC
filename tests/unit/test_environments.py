@@ -430,3 +430,63 @@ def test_interrupted_lock_write_leaves_no_partial_lock_and_allows_retry(
     rec = create_managed_environment(ws, "retryme", with_pip=False)
     assert rec.name == "retryme"
     assert [lk.name for lk in list_environments(ws)] == ["retryme"]
+
+
+@pytest.mark.parametrize("case", ["success", "pip_failure", "inventory_failure"])
+def test_long_log_tail_sanitizes_urls_crossing_truncation_boundary(
+    tmp_path: Path, case: str
+) -> None:
+    ws = tmp_path / "ws"
+    rec = create_managed_environment(ws, f"longlog-{case}", with_pip=False)
+    env_dir = Path(rec.managed_path or "")
+
+    url = "https://user:synthetic-pass@example.invalid/simple?token=synthetic-boundary-marker"
+    # Pad tail so the 2,000-character slice starts AFTER "https://", inside the URL.
+    tail_pad = "x" * 1965
+    long_stream = f"prefix {url} {tail_pad}"
+    assert "https://" not in long_stream[-2000:]
+    assert "synthetic-boundary-marker" in long_stream[-2000:]
+
+    def fake_pip(_: list[str]) -> ProbeCommandOutput:
+        rc = 1 if case == "pip_failure" else 0
+        return ProbeCommandOutput(rc, long_stream, long_stream)
+
+    def fake_probe(cmd: list[str]) -> ProbeCommandOutput:
+        if '"probe_id": "python_info"' in cmd[2]:
+            return ProbeCommandOutput(
+                0,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "probe_id": "python_info",
+                        "status": "ok",
+                        "observed": {
+                            "python_version": rec.python_version,
+                            "python_executable": rec.python_executable,
+                            "prefix": str(env_dir),
+                            "base_prefix": "/usr",
+                            "is_venv": True,
+                        },
+                    }
+                ),
+            )
+        if case == "inventory_failure":
+            return ProbeCommandOutput(124, "", "inventory timed out")
+        return ProbeCommandOutput(
+            0,
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "probe_id": "package_inventory",
+                    "status": "ok",
+                    "observed": {"packages": {"demo": "1.0.0"}},
+                }
+            ),
+        )
+
+    res = install_dependencies(rec, ["demo"], runner=fake_pip, probe_runner=fake_probe)
+    expected_status = "installed" if case == "success" else "failed"
+    assert res.status == expected_status
+    for stream in (res.stdout_tail, res.stderr_tail):
+        assert "synthetic-boundary-marker" not in stream
+        assert "synthetic-pass" not in stream

@@ -36,6 +36,11 @@ def sanitize_text(text: str) -> str:
     return _URL_RE.sub(lambda m: sanitize_url(m.group(0)), text)
 
 
+def _sanitize_tail(text: str, limit: int = 2000) -> str:
+    """Sanitize the full diagnostic stream before truncating to the last `limit` chars."""
+    return sanitize_text(text)[-limit:]
+
+
 def _default_install_runner(cmd: list[str]) -> ProbeCommandOutput:
     try:
         proc = subprocess.run(
@@ -149,8 +154,8 @@ def install_dependencies(
             error=sanitize_text(
                 (out.stderr or out.stdout or f"pip exited with code {out.returncode}").strip()
             ),
-            stdout_tail=sanitize_text(out.stdout[-2000:]),
-            stderr_tail=sanitize_text(out.stderr[-2000:]),
+            stdout_tail=_sanitize_tail(out.stdout),
+            stderr_tail=_sanitize_tail(out.stderr),
         )
 
     inv_ok, new_packages, inv_warnings = collect_package_inventory_result(
@@ -167,8 +172,8 @@ def install_dependencies(
                 "Packages installed but refreshing lockfile inventory failed: "
                 + ("; ".join(inv_warnings) or "probe failed")
             ),
-            stdout_tail=sanitize_text(out.stdout[-2000:]),
-            stderr_tail=sanitize_text(out.stderr[-2000:]),
+            stdout_tail=_sanitize_tail(out.stdout),
+            stderr_tail=_sanitize_tail(out.stderr),
         )
 
     provenance_entry = {
@@ -193,7 +198,7 @@ def install_dependencies(
         requested_packages=safe_packages,
         command=safe_cmd,
         returncode=0,
-        stdout_tail=sanitize_text(out.stdout[-2000:]),
-        stderr_tail=sanitize_text(out.stderr[-2000:]),
+        stdout_tail=_sanitize_tail(out.stdout),
+        stderr_tail=_sanitize_tail(out.stderr),
         updated_lock_digest=updated_digest,
     )
