@@ -11,11 +11,13 @@ from typer.testing import CliRunner
 
 from mosaic.cli.app import app
 from mosaic.environments import (
+    OWNERSHIP_MARKER,
     create_managed_environment,
     export_environment,
     inspect_existing_environment,
     install_dependencies,
     list_environments,
+    read_lockfile,
     remove_managed_environment,
     verify_environment,
 )
@@ -29,7 +31,6 @@ def test_inspect_existing_environment_without_torch(tmp_path: Path) -> None:
     venv.create(wl_venv, symlinks=True, with_pip=False)
     wl_py = wl_venv / "bin" / "python"
 
-    # Simulate base ROCm env with no PyTorch installed.
     def fake_runner(cmd: list[str]) -> ProbeCommandOutput:
         script = cmd[2]
         if '"probe_id": "python_info"' in script:
@@ -85,43 +86,107 @@ def test_inspect_existing_environment_without_torch(tmp_path: Path) -> None:
     assert install_res.status == "refused"
 
 
-def test_managed_environment_create_list_verify_export_and_cleanup(tmp_path: Path) -> None:
+def test_managed_env_lifecycle_ownership_and_lock_integrity(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
-    rec = create_managed_environment(ws, "baseline")
-    assert rec.mode == "managed"
-    assert (ws / "environments" / "baseline" / ".mosaic-owned.json").is_file()
-    assert (ws / "locks" / "baseline.json").is_file()
-
-    locks = list_environments(ws)
-    assert [lk.name for lk in locks] == ["baseline"]
-
-    verify_res = verify_environment(ws, "baseline", verify_gpu=False)
-    assert verify_res["status"] == "passed"
-
-    # Failed dependency install preserves diagnostics and leaves existing lock untouched.
-    def fail_pip(_: list[str]) -> ProbeCommandOutput:
-        return ProbeCommandOutput(1, "", "No matching distribution found for fake-pkg")
-
-    dep_res = install_dependencies(rec, ["fake-pkg"], runner=fail_pip)
-    assert dep_res.status == "failed"
-    assert "No matching distribution" in (dep_res.error or "")
-
-    # Export lockfile succeeds once and refuses to overwrite.
-    exported = export_environment(ws, "baseline", tmp_path / "baseline-lock.json")
-    assert exported.is_file()
+    # Pre-existing lock blocks creation and stays byte-for-byte untouched.
+    pre_lock = ws / "locks" / "collision.json"
+    pre_lock.parent.mkdir(parents=True)
+    pre_lock.write_text('{"custom": "keep"}\n', encoding="utf-8")
     with pytest.raises(FileExistsError):
-        export_environment(ws, "baseline", exported)
+        create_managed_environment(ws, "collision", with_pip=False)
+    assert pre_lock.read_text(encoding="utf-8") == '{"custom": "keep"}\n'
+    pre_lock.unlink()
 
-    # Cleanup refuses directories without MOSAIC ownership marker.
-    foreign = ws / "environments" / "foreign"
-    foreign.mkdir(parents=True)
-    with pytest.raises(PermissionError):
-        remove_managed_environment(ws, "foreign")
-    assert foreign.is_dir()
+    rec = create_managed_environment(ws, "baseline", with_pip=False)
+    assert rec.mode == "managed"
+    assert (ws / "environments" / "baseline" / OWNERSHIP_MARKER).is_file()
+    lock_path = ws / "locks" / "baseline.json"
+    assert lock_path.is_file()
 
-    # Owned managed environment can be cleaned up cleanly.
+    assert [lk.name for lk in list_environments(ws)] == ["baseline"]
+    assert verify_environment(ws, "baseline", verify_gpu=False)["status"] == "passed"
+
+    # Successful install refreshes lockfile with full inventory and new digest.
+    old_digest = read_lockfile(lock_path).digest
+
+    def ok_pip(_: list[str]) -> ProbeCommandOutput:
+        return ProbeCommandOutput(0, "Successfully installed demo-pkg-1.0.0\n")
+
+    def fake_probe(cmd: list[str]) -> ProbeCommandOutput:
+        if '"probe_id": "package_inventory"' in cmd[2]:
+            return ProbeCommandOutput(
+                0,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "probe_id": "package_inventory",
+                        "status": "ok",
+                        "observed": {"packages": {"demo-pkg": "1.0.0"}},
+                    }
+                ),
+            )
+        return ProbeCommandOutput(1, "", "unexpected")
+
+    ok_res = install_dependencies(rec, ["demo-pkg"], runner=ok_pip, probe_runner=fake_probe)
+    assert ok_res.status == "installed"
+    updated_lock = read_lockfile(lock_path)
+    assert updated_lock.digest != old_digest
+    assert updated_lock.packages == {"demo-pkg": "1.0.0"}
+    assert len(updated_lock.source_provenance) == 1
+
+    # Tampered lock digest is rejected.
+    raw = json.loads(lock_path.read_text(encoding="utf-8"))
+    raw["python_version"] = "3.9.9"
+    lock_path.write_text(json.dumps(raw), encoding="utf-8")
+    tampered = verify_environment(ws, "baseline")
+    assert tampered["status"] == "failed"
+    assert tampered["reason"] == "lockfile_invalid"
+
+    # Restore valid lock; simulate missing ownership marker blocking pip.
+    from mosaic.environments.lockfile import write_lockfile
+
+    write_lockfile(rec, lock_path, exclusive=False)
+    marker = ws / "environments" / "baseline" / OWNERSHIP_MARKER
+    saved_marker = marker.read_text(encoding="utf-8")
+    marker.unlink()
+    pip_called = False
+
+    def should_not_run(_: list[str]) -> ProbeCommandOutput:
+        nonlocal pip_called
+        pip_called = True
+        return ProbeCommandOutput(0, "")
+
+    refused = install_dependencies(rec, ["x"], runner=should_not_run)
+    assert refused.status == "refused"
+    assert pip_called is False
+    marker.write_text(saved_marker, encoding="utf-8")
+
+    # Failed inventory probe fails verification (never false pass).
+    def timeout_runner(_: list[str]) -> ProbeCommandOutput:
+        return ProbeCommandOutput(124, "", "timed out")
+
+    failed_probe = verify_environment(ws, "baseline", runner=timeout_runner)
+    assert failed_probe["status"] == "failed"
+
+    # Removing managed env makes subsequent verify fail as interpreter_missing.
     assert remove_managed_environment(ws, "baseline") is True
-    assert not (ws / "environments" / "baseline").exists()
+    missing = verify_environment(ws, "baseline")
+    assert missing["status"] == "failed"
+    assert missing["reason"] == "interpreter_missing"
+
+
+def test_partial_venv_creation_failure_rolls_back(tmp_path: Path, monkeypatch) -> None:
+    ws = tmp_path / "ws"
+
+    def boom(self, env_dir):
+        (Path(env_dir) / "partial.txt").write_text("half", encoding="utf-8")
+        raise OSError("Simulated disk full")
+
+    monkeypatch.setattr(venv.EnvBuilder, "create", boom)
+    with pytest.raises(OSError, match="Simulated disk full"):
+        create_managed_environment(ws, "broken", with_pip=False)
+    assert not (ws / "environments" / "broken").exists()
+    assert not (ws / "locks" / "broken.json").exists()
 
 
 def test_cli_env_commands(tmp_path: Path) -> None:
@@ -150,3 +215,5 @@ def test_cli_env_commands(tmp_path: Path) -> None:
     )
     assert res_export.exit_code == 0
     assert out.is_file()
+    with pytest.raises(FileExistsError):
+        export_environment(ws, "baseline", out)

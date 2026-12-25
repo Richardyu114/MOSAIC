@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -20,12 +20,14 @@ class EnvironmentRecord(BaseModel):
     base_prefix: str | None = None
     system_site_packages: bool = False
     packages: dict[str, str] = Field(default_factory=dict)
+    source_provenance: list[dict[str, Any]] = Field(default_factory=list)
     torch_version: str | None = None
     hip_version: str | None = None
     gpu_available: bool | None = None
     warnings: list[str] = Field(default_factory=list)
     created_at: str | None = None
     managed_path: str | None = None
+    lock_path: str | None = None
 
 
 class DependencyInstallResult(BaseModel):
@@ -38,3 +40,4 @@ class DependencyInstallResult(BaseModel):
     error: str | None = None
     stdout_tail: str = ""
     stderr_tail: str = ""
+    updated_lock_digest: str | None = None

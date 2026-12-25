@@ -105,6 +105,8 @@ def doctor(
     )
     if json_output:
         typer.echo(json.dumps(snapshot.model_dump(mode="json"), indent=2, ensure_ascii=False))
+        if verify_gpu and snapshot.devices.gpu_smoke != "passed":
+            raise typer.Exit(code=1)
         return
 
     table = Table(title="MOSAIC Doctor (In-Container Mode)")
@@ -177,6 +179,8 @@ def doctor(
 
     for warning in snapshot.warnings:
         console.print(f"[yellow]Warning:[/yellow] {warning}")
+    if verify_gpu and snapshot.devices.gpu_smoke != "passed":
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -198,13 +202,32 @@ def init(
         "--no-gpu-probes",
         help="Skip invoking rocminfo/amd-smi during initial snapshot.",
     ),
+    verify_gpu: bool = typer.Option(
+        False,
+        "--verify-gpu",
+        help="Run a lightweight compute smoke test during initial snapshot.",
+    ),
+    assigned_gpus: int | None = typer.Option(
+        None,
+        "--assigned-gpus",
+        min=0,
+        help="Optional platform-assigned GPU count declared for this container.",
+    ),
 ) -> None:
     """Initialize or safely reopen a workspace Run Ledger."""
+    if no_gpu_probes and verify_gpu:
+        _emit_error(
+            "Options --no-gpu-probes and --verify-gpu are mutually exclusive.",
+            code="conflicting_options",
+            json_output=False,
+        )
     ws = workspace.resolve()
     target_ledger = ledger_path if ledger_path is not None else ws / DEFAULT_LEDGER_PATH
     snapshot = discover_runtime(
         workspace_path=ws,
         skip_gpu_probes=no_gpu_probes,
+        verify_gpu=verify_gpu,
+        assigned_gpus=assigned_gpus,
         workload_python=workload_python,
     )
     with RunLedger(target_ledger) as ledger:
@@ -452,7 +475,7 @@ def env_export(
     """Export an environment lockfile JSON without overwriting existing files."""
     try:
         out_path = export_environment(workspace, name, output)
-    except (FileNotFoundError, FileExistsError) as exc:
+    except (FileNotFoundError, FileExistsError, ValueError) as exc:
         _emit_error(str(exc), code="env_export_failed", json_output=json_output)
 
     if json_output:

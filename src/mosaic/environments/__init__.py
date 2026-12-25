@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from mosaic.environments.base import (
@@ -13,12 +14,20 @@ from mosaic.environments.base import (
 )
 from mosaic.environments.dependencies import install_dependencies
 from mosaic.environments.existing import inspect_existing_environment
-from mosaic.environments.inventory import collect_package_inventory
+from mosaic.environments.inventory import (
+    collect_package_inventory,
+    collect_package_inventory_result,
+)
 from mosaic.environments.lockfile import EnvironmentLock, build_lock, read_lockfile, write_lockfile
-from mosaic.environments.python import create_managed_environment, remove_managed_environment
+from mosaic.environments.python import (
+    create_managed_environment,
+    remove_managed_environment,
+    verify_managed_ownership,
+)
 from mosaic.probes import ProbeRunner
 from mosaic.probes.gpu_smoke import run_gpu_smoke_probe
 from mosaic.probes.gpu_visibility import run_gpu_visibility_probe
+from mosaic.probes.python_info import run_python_info_probe
 
 
 def list_environments(workspace: Path) -> list[EnvironmentLock]:
@@ -39,36 +48,115 @@ def verify_environment(
     verify_gpu: bool = False,
     runner: ProbeRunner | None = None,
 ) -> dict:
-    """Verify a lockfile-backed environment (and optionally run GPU smoke test)."""
+    """Verify a lockfile-backed environment (integrity, interpreter, full inventory, optional GPU)."""
     lock_path = Path(workspace).resolve() / "locks" / f"{name}.json"
     if not lock_path.is_file():
         raise FileNotFoundError(f"Environment lockfile not found: {lock_path}")
-    lock = read_lockfile(lock_path)
+
+    try:
+        lock = read_lockfile(lock_path)
+    except ValueError as exc:
+        return {
+            "name": name,
+            "lock_digest": None,
+            "status": "failed",
+            "reason": "lockfile_invalid",
+            "error": str(exc),
+            "package_drifts": {},
+            "extra_packages": {},
+            "gpu_visibility": None,
+            "gpu_smoke": None,
+            "warnings": [],
+        }
 
     py_exe = lock.python_executable
-    packages, warnings = collect_package_inventory(py_exe, packages=None, runner=runner)
+    if not os.path.exists(py_exe):
+        return {
+            "name": name,
+            "lock_digest": lock.digest,
+            "status": "failed",
+            "reason": "interpreter_missing",
+            "error": f"Interpreter not found: {py_exe}",
+            "package_drifts": {},
+            "extra_packages": {},
+            "gpu_visibility": None,
+            "gpu_smoke": None,
+            "warnings": [f"Environment '{name}' interpreter is missing or removed: {py_exe}"],
+        }
+
+    warnings: list[str] = []
+    py_res = run_python_info_probe(py_exe, runner=runner)
+    warnings.extend(py_res.warnings)
+    if py_res.status != "ok":
+        return {
+            "name": name,
+            "lock_digest": lock.digest,
+            "status": "failed",
+            "reason": "python_probe_failed",
+            "error": py_res.error or "python_info probe failed",
+            "package_drifts": {},
+            "extra_packages": {},
+            "gpu_visibility": None,
+            "gpu_smoke": None,
+            "warnings": warnings,
+        }
+
+    actual_py_ver = str(py_res.observed.get("python_version", "unknown"))
+    python_version_mismatch = actual_py_ver != lock.python_version
+    if python_version_mismatch:
+        warnings.append(
+            f"Python version mismatch: locked={lock.python_version}, actual={actual_py_ver}"
+        )
+
+    inv_ok, packages, inv_warnings = collect_package_inventory_result(
+        py_exe, packages=None, runner=runner
+    )
+    warnings.extend(inv_warnings)
+    if not inv_ok:
+        return {
+            "name": name,
+            "lock_digest": lock.digest,
+            "status": "failed",
+            "reason": "inventory_probe_failed",
+            "error": "package_inventory probe failed",
+            "package_drifts": {},
+            "extra_packages": {},
+            "gpu_visibility": None,
+            "gpu_smoke": None,
+            "warnings": warnings,
+        }
+
     drifts = {
         pkg: {"locked": ver, "actual": packages.get(pkg)}
         for pkg, ver in lock.packages.items()
         if packages.get(pkg) != ver
     }
+    extras = {
+        pkg: ver
+        for pkg, ver in packages.items()
+        if pkg not in lock.packages
+    }
 
     gpu_visibility = None
     gpu_smoke = None
+    gpu_ok = True
     if verify_gpu:
         vis = run_gpu_visibility_probe(py_exe, runner=runner)
         gpu_visibility = vis.model_dump(mode="json")
+        warnings.extend(vis.warnings)
         smoke = run_gpu_smoke_probe(py_exe, runner=runner)
         gpu_smoke = smoke.model_dump(mode="json")
-        warnings.extend(vis.warnings)
         warnings.extend(smoke.warnings)
+        gpu_ok = vis.status == "ok" and smoke.status == "ok"
 
-    ok = not drifts and (gpu_smoke is None or gpu_smoke["status"] == "ok")
+    ok = not python_version_mismatch and not drifts and not extras and gpu_ok
     return {
         "name": name,
         "lock_digest": lock.digest,
         "status": "passed" if ok else "failed",
+        "python_version": {"locked": lock.python_version, "actual": actual_py_ver},
         "package_drifts": drifts,
+        "extra_packages": extras,
         "gpu_visibility": gpu_visibility,
         "gpu_smoke": gpu_smoke,
         "warnings": warnings,
@@ -100,6 +188,7 @@ __all__ = [
     "OWNERSHIP_MARKER",
     "build_lock",
     "collect_package_inventory",
+    "collect_package_inventory_result",
     "create_managed_environment",
     "export_environment",
     "inspect_existing_environment",
@@ -108,5 +197,6 @@ __all__ = [
     "read_lockfile",
     "remove_managed_environment",
     "verify_environment",
+    "verify_managed_ownership",
     "write_lockfile",
 ]

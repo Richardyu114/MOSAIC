@@ -12,6 +12,7 @@ from mosaic.domain.states import CapabilityStatus
 class DeviceInfo(BaseModel):
     assigned: int | None = Field(default=None, ge=0)
     inventory_count: int | None = Field(default=None, ge=0)
+    inventory_devices: list[dict[str, Any]] = Field(default_factory=list)
     visible: int | None = Field(default=None, ge=0)
     visibility_verified: bool = False
     visibility_source: str | None = None

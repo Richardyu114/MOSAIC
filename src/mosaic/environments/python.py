@@ -1,4 +1,4 @@
-"""Managed isolated Python venv creation and ownership-verified cleanup."""
+"""Managed isolated Python venv creation and ownership-verified operations."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from mosaic.environments.base import OWNERSHIP_MARKER, EnvironmentRecord
-from mosaic.environments.inventory import collect_package_inventory
+from mosaic.environments.inventory import collect_package_inventory_result
 from mosaic.environments.lockfile import write_lockfile
 from mosaic.probes import ProbeRunner
 from mosaic.probes.python_info import run_python_info_probe
@@ -30,18 +30,64 @@ def _venv_python(env_dir: Path) -> Path:
     return win_py if win_py.exists() else unix_py
 
 
+def verify_managed_ownership(
+    managed_dir: Path,
+    name: str,
+    *,
+    python_executable: str | None = None,
+) -> Path:
+    """Verify that `managed_dir` is an intact MOSAIC-owned managed environment."""
+    env_dir = Path(managed_dir).resolve()
+    if not env_dir.is_dir():
+        raise PermissionError(f"Managed environment directory does not exist: {env_dir}")
+
+    marker_path = env_dir / OWNERSHIP_MARKER
+    if not marker_path.is_file():
+        raise PermissionError(
+            f"Refusing operation on '{env_dir}': missing MOSAIC ownership marker."
+        )
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PermissionError(
+            f"Refusing operation on '{env_dir}': invalid ownership marker ({exc})."
+        ) from exc
+    if (
+        marker.get("owner") != "mosaic"
+        or marker.get("mode") != "managed"
+        or marker.get("name") != name
+    ):
+        raise PermissionError(
+            f"Refusing operation on '{env_dir}': ownership marker does not match '{name}'."
+        )
+
+    if python_executable is not None:
+        py_abs = Path(os.path.abspath(python_executable))
+        try:
+            py_abs.relative_to(env_dir)
+        except ValueError as exc:
+            raise PermissionError(
+                f"Interpreter '{py_abs}' does not belong to managed environment '{env_dir}'."
+            ) from exc
+        if not py_abs.exists():
+            raise PermissionError(f"Interpreter does not exist: {py_abs}")
+    return env_dir
+
+
 def create_managed_environment(
     workspace: Path,
     name: str,
     *,
     system_site_packages: bool = False,
+    with_pip: bool = True,
     base_python: str | None = None,
     runner: ProbeRunner | None = None,
 ) -> EnvironmentRecord:
     """Create a managed isolated venv inside `<workspace>/environments/<name>`.
 
-    Writes an ownership marker `.mosaic-owned.json` and an initial lockfile under
-    `<workspace>/locks/<name>.json`. Never modifies the caller's environment.
+    Reserves both the environment directory and lockfile path exclusively before
+    populating them. Any failure during venv creation or mandatory metadata probes
+    cleans up only resources created by this attempt.
     """
     _validate_env_name(name)
     if base_python is not None and os.path.abspath(base_python) != os.path.abspath(sys.executable):
@@ -52,19 +98,24 @@ def create_managed_environment(
 
     ws = Path(workspace).resolve()
     env_dir = ws / "environments" / name
+    lock_path = ws / "locks" / f"{name}.json"
+
+    if lock_path.exists():
+        raise FileExistsError(f"Environment lockfile already exists: {lock_path}")
     if env_dir.exists():
         raise FileExistsError(f"Environment directory already exists: {env_dir}")
 
     env_dir.parent.mkdir(parents=True, exist_ok=True)
-    builder = venv.EnvBuilder(
-        system_site_packages=system_site_packages,
-        symlinks=True,
-        with_pip=False,
-    )
-    created_dir = False
+    # Acquire the directory exclusively BEFORE populating so partial failures are rolled back.
+    env_dir.mkdir(parents=False, exist_ok=False)
+    created_lock = False
     try:
+        builder = venv.EnvBuilder(
+            system_site_packages=system_site_packages,
+            symlinks=True,
+            with_pip=with_pip,
+        )
         builder.create(env_dir)
-        created_dir = True
 
         now = datetime.now(timezone.utc).isoformat()
         marker = {
@@ -81,30 +132,44 @@ def create_managed_environment(
 
         py_exe = str(_venv_python(env_dir))
         py_res = run_python_info_probe(py_exe, runner=runner)
-        py_ver = (
-            str(py_res.observed.get("python_version", "unknown"))
-            if py_res.status == "ok"
-            else "unknown"
+        if py_res.status != "ok":
+            raise RuntimeError(
+                f"Mandatory python_info probe failed for '{name}': {py_res.error or py_res.status}"
+            )
+        py_ver = str(py_res.observed.get("python_version", ""))
+        if not py_ver or py_ver == "unknown":
+            raise RuntimeError(f"Could not determine Python version for '{name}'.")
+
+        inv_ok, packages, pkg_warnings = collect_package_inventory_result(
+            py_exe, packages=None, runner=runner
         )
-        packages, pkg_warnings = collect_package_inventory(py_exe, runner=runner)
+        if not inv_ok:
+            raise RuntimeError(
+                f"Mandatory package_inventory probe failed for '{name}': "
+                f"{'; '.join(pkg_warnings) or 'probe failed'}"
+            )
 
         record = EnvironmentRecord(
             name=name,
             mode="managed",
             python_executable=py_exe,
             python_version=py_ver,
-            prefix=py_res.observed.get("prefix") if py_res.status == "ok" else str(env_dir),
-            base_prefix=py_res.observed.get("base_prefix") if py_res.status == "ok" else None,
+            prefix=py_res.observed.get("prefix"),
+            base_prefix=py_res.observed.get("base_prefix"),
             system_site_packages=system_site_packages,
             packages=packages,
             warnings=list(py_res.warnings) + pkg_warnings,
             created_at=now,
             managed_path=str(env_dir),
+            lock_path=str(lock_path),
         )
-        write_lockfile(record, ws / "locks" / f"{name}.json")
+        write_lockfile(record, lock_path, exclusive=True)
+        created_lock = True
         return record
     except BaseException:
-        if created_dir and env_dir.exists():
+        if created_lock and lock_path.exists():
+            lock_path.unlink(missing_ok=True)
+        if env_dir.exists():
             shutil.rmtree(env_dir, ignore_errors=True)
         raise
 
@@ -116,22 +181,6 @@ def remove_managed_environment(workspace: Path, name: str) -> bool:
     env_dir = ws / "environments" / name
     if not env_dir.exists():
         return False
-
-    marker_path = env_dir / OWNERSHIP_MARKER
-    if not marker_path.is_file():
-        raise PermissionError(
-            f"Refusing to remove '{env_dir}': missing MOSAIC ownership marker."
-        )
-    try:
-        marker = json.loads(marker_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise PermissionError(
-            f"Refusing to remove '{env_dir}': invalid ownership marker ({exc})."
-        ) from exc
-    if marker.get("owner") != "mosaic" or marker.get("name") != name:
-        raise PermissionError(
-            f"Refusing to remove '{env_dir}': ownership marker does not match."
-        )
-
+    verify_managed_ownership(env_dir, name)
     shutil.rmtree(env_dir)
     return True
