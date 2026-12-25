@@ -243,3 +243,79 @@ def test_discover_runtime_verifies_visibility_and_gpu_smoke_with_mocks(tmp_path:
     assert snapshot.devices.verified_count == 1
     assert snapshot.devices.runtime_backend == "HIP"
     assert snapshot.devices.gpu_smoke == "passed"
+    assert snapshot.devices.visibility_source is not None
+    assert len(snapshot.devices.runtime_devices) == 1
+
+
+def test_device_sufficiency_conflict_and_permission_denied(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from mosaic.cli.app import app
+    from mosaic.runtime import check_device_sufficiency
+
+    # Issue #2 A4: inventory=8, assigned=4, mask=8, runtime_visible=2 -> target=8 must report gap.
+    def fake_runner(cmd: list[str]) -> CommandOutput:
+        if cmd[0] == "rocminfo":
+            return CommandOutput(0, "  Name:                    gfx942\n")
+        if cmd[0] == "amd-smi":
+            uuids = "\n".join(f"GPU {i}\n  UUID: 0x{i:02d}" for i in range(8))
+            return CommandOutput(0, uuids)
+        if len(cmd) > 2 and '"probe_id": "gpu_visibility"' in cmd[2]:
+            return CommandOutput(
+                0,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "probe_id": "gpu_visibility",
+                        "status": "ok",
+                        "observed": {
+                            "visible_count": 2,
+                            "backend": "HIP",
+                            "devices": [
+                                {"index": 0, "name": "MI325X", "arch": "gfx942"},
+                                {"index": 1, "name": "MI325X", "arch": "gfx942"},
+                            ],
+                        },
+                    }
+                ),
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    snap = discover_runtime(
+        tmp_path,
+        assigned_gpus=4,
+        command_runner=fake_runner,
+        which=lambda name: f"/opt/rocm/bin/{name}" if name in {"rocminfo", "amd-smi"} else None,
+        env={"HIP_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
+        rocm_root=tmp_path / "no-rocm",
+        frameworks={"torch": "2.11.0+rocm"},
+        container_marker_exists=True,
+    )
+    ok, msg = check_device_sufficiency(snap, required_gpus=8)
+    assert ok is False
+    assert "effective 2" in msg
+    assert "required 8" in msg
+
+    # Permission denied probe failure is recorded explicitly.
+    def denied_runner(cmd: list[str]) -> CommandOutput:
+        return CommandOutput(13, "", "Permission denied accessing /dev/kfd")
+
+    denied = discover_runtime(
+        tmp_path,
+        command_runner=denied_runner,
+        which=lambda _: None,
+        env={},
+        rocm_root=tmp_path / "no-rocm",
+        frameworks={"torch": "2.11.0+rocm"},
+        container_marker_exists=True,
+    )
+    assert denied.devices.visibility_verified is False
+    assert denied.devices.visible is None
+    assert "Permission denied" in (denied.devices.visibility_failure_reason or "")
+
+    # Conflicting CLI flags (--no-gpu-probes + --verify-gpu) return structured error.
+    res = CliRunner().invoke(
+        app, ["doctor", "--no-gpu-probes", "--verify-gpu", "--json"]
+    )
+    assert res.exit_code == 1
+    assert json.loads(res.stdout)["code"] == "conflicting_options"

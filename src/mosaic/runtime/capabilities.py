@@ -14,7 +14,10 @@ class DeviceInfo(BaseModel):
     inventory_count: int | None = Field(default=None, ge=0)
     visible: int | None = Field(default=None, ge=0)
     visibility_verified: bool = False
+    visibility_source: str | None = None
+    visibility_failure_reason: str | None = None
     visibility_hints: dict[str, list[str]] = Field(default_factory=dict)
+    runtime_devices: list[dict[str, Any]] = Field(default_factory=list)
     verified_count: int | None = Field(default=None, ge=0)
     runtime_backend: str = "unknown"
     arch: list[str] = Field(default_factory=list)

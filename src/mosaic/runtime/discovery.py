@@ -61,9 +61,11 @@ def _default_command_runner(cmd: list[str]) -> CommandOutput:
             check=False,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         return CommandOutput(proc.returncode, proc.stdout, proc.stderr)
+    except subprocess.TimeoutExpired as exc:
+        return CommandOutput(124, "", f"Command '{cmd[0]}' timed out after {exc.timeout}s")
     except (OSError, subprocess.SubprocessError) as exc:
         return CommandOutput(127, "", str(exc))
 
@@ -157,11 +159,43 @@ def _parse_amd_smi_uuids(stdout: str) -> list[str]:
     uuids: list[str] = []
     for line in stdout.splitlines():
         stripped = line.strip()
-        if "UUID" in stripped and ":" in stripped:
+        if ("UUID" in stripped or stripped.startswith("ASIC_SERIAL")) and ":" in stripped:
             value = stripped.split(":", 1)[1].strip()
             if value:
                 uuids.append(value)
     return uuids
+
+
+def check_device_sufficiency(
+    snapshot: RuntimeSnapshot,
+    required_gpus: int,
+) -> tuple[bool, str]:
+    """Check whether confirmed runtime devices satisfy `required_gpus`.
+
+    Never uses management inventory or unverified visibility masks to satisfy
+    a device requirement.
+    """
+    if required_gpus < 1:
+        raise ValueError("required_gpus must be >= 1")
+    d = snapshot.devices
+    if d.visibility_verified and d.visible is not None:
+        effective = d.visible
+        if d.assigned is not None:
+            effective = min(effective, d.assigned)
+        if effective >= required_gpus:
+            return True, f"Sufficient devices: {effective} >= {required_gpus}."
+        return (
+            False,
+            f"Insufficient devices: required {required_gpus}, effective {effective} "
+            f"(assigned={d.assigned}, inventory={d.inventory_count}, "
+            f"runtime_visible={d.visible}).",
+        )
+    return (
+        False,
+        f"Unverified device visibility for requirement {required_gpus} "
+        f"(assigned={d.assigned}, inventory={d.inventory_count}, "
+        f"visibility_hints={d.visibility_hints}).",
+    )
 
 
 def discover_runtime(
@@ -169,6 +203,7 @@ def discover_runtime(
     *,
     skip_gpu_probes: bool = False,
     verify_gpu: bool = False,
+    assigned_gpus: int | None = None,
     workload_python: str | Path | None = None,
     command_runner: CommandRunner | None = None,
     which: Callable[[str], str | None] = _default_which,
@@ -223,6 +258,7 @@ def discover_runtime(
         )
 
     device_info = DeviceInfo(
+        assigned=assigned_gpus,
         visibility_hints=visibility_hints,
         visibility_verified=False,
         gpu_smoke="skipped" if skip_gpu_probes else "pending",
@@ -265,6 +301,10 @@ def discover_runtime(
             if isinstance(count, int):
                 device_info.visible = count
                 device_info.visibility_verified = True
+                device_info.visibility_source = f"probe:{vis.probe_id}@{wl_exe}"
+            raw_devs = vis.observed.get("devices", [])
+            if isinstance(raw_devs, list):
+                device_info.runtime_devices = [d for d in raw_devs if isinstance(d, dict)]
             backend = vis.observed.get("backend")
             if isinstance(backend, str) and backend:
                 device_info.runtime_backend = backend
@@ -272,14 +312,17 @@ def discover_runtime(
                 archs = sorted(
                     {
                         str(d["arch"])
-                        for d in vis.observed.get("devices", [])
-                        if isinstance(d, dict) and d.get("arch")
+                        for d in device_info.runtime_devices
+                        if d.get("arch")
                     }
                 )
                 if archs:
                     device_info.arch = archs
         elif vis.status == "failed" and vis.error:
+            device_info.visibility_failure_reason = vis.error
             warnings.append(f"Runtime GPU visibility probe failed: {vis.error}")
+        elif vis.status == "unavailable":
+            device_info.visibility_failure_reason = "probe_unavailable"
 
         if verify_gpu:
             smoke = run_gpu_smoke_probe(wl_exe, runner=_probe_adapter)

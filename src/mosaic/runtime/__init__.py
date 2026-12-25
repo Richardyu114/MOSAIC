@@ -8,7 +8,7 @@ from mosaic.runtime.capabilities import (
     RuntimeSnapshot,
     WorkspaceInfo,
 )
-from mosaic.runtime.discovery import CommandOutput, discover_runtime
+from mosaic.runtime.discovery import CommandOutput, check_device_sufficiency, discover_runtime
 from mosaic.runtime.fingerprint import compute_env_fingerprint
 
 __all__ = [
@@ -19,6 +19,7 @@ __all__ = [
     "PolicyInfo",
     "RuntimeSnapshot",
     "WorkspaceInfo",
+    "check_device_sufficiency",
     "compute_env_fingerprint",
     "discover_runtime",
 ]

@@ -61,41 +61,52 @@ def create_managed_environment(
         symlinks=True,
         with_pip=False,
     )
-    builder.create(env_dir)
+    created_dir = False
+    try:
+        builder.create(env_dir)
+        created_dir = True
 
-    now = datetime.now(timezone.utc).isoformat()
-    marker = {
-        "owner": "mosaic",
-        "schema_version": 1,
-        "name": name,
-        "mode": "managed",
-        "created_at": now,
-        "system_site_packages": system_site_packages,
-    }
-    (env_dir / OWNERSHIP_MARKER).write_text(
-        json.dumps(marker, indent=2) + "\n", encoding="utf-8"
-    )
+        now = datetime.now(timezone.utc).isoformat()
+        marker = {
+            "owner": "mosaic",
+            "schema_version": 1,
+            "name": name,
+            "mode": "managed",
+            "created_at": now,
+            "system_site_packages": system_site_packages,
+        }
+        (env_dir / OWNERSHIP_MARKER).write_text(
+            json.dumps(marker, indent=2) + "\n", encoding="utf-8"
+        )
 
-    py_exe = str(_venv_python(env_dir))
-    py_res = run_python_info_probe(py_exe, runner=runner)
-    py_ver = str(py_res.observed.get("python_version", "unknown")) if py_res.status == "ok" else "unknown"
-    packages, pkg_warnings = collect_package_inventory(py_exe, runner=runner)
+        py_exe = str(_venv_python(env_dir))
+        py_res = run_python_info_probe(py_exe, runner=runner)
+        py_ver = (
+            str(py_res.observed.get("python_version", "unknown"))
+            if py_res.status == "ok"
+            else "unknown"
+        )
+        packages, pkg_warnings = collect_package_inventory(py_exe, runner=runner)
 
-    record = EnvironmentRecord(
-        name=name,
-        mode="managed",
-        python_executable=py_exe,
-        python_version=py_ver,
-        prefix=py_res.observed.get("prefix") if py_res.status == "ok" else str(env_dir),
-        base_prefix=py_res.observed.get("base_prefix") if py_res.status == "ok" else None,
-        system_site_packages=system_site_packages,
-        packages=packages,
-        warnings=list(py_res.warnings) + pkg_warnings,
-        created_at=now,
-        managed_path=str(env_dir),
-    )
-    write_lockfile(record, ws / "locks" / f"{name}.json")
-    return record
+        record = EnvironmentRecord(
+            name=name,
+            mode="managed",
+            python_executable=py_exe,
+            python_version=py_ver,
+            prefix=py_res.observed.get("prefix") if py_res.status == "ok" else str(env_dir),
+            base_prefix=py_res.observed.get("base_prefix") if py_res.status == "ok" else None,
+            system_site_packages=system_site_packages,
+            packages=packages,
+            warnings=list(py_res.warnings) + pkg_warnings,
+            created_at=now,
+            managed_path=str(env_dir),
+        )
+        write_lockfile(record, ws / "locks" / f"{name}.json")
+        return record
+    except BaseException:
+        if created_dir and env_dir.exists():
+            shutil.rmtree(env_dir, ignore_errors=True)
+        raise
 
 
 def remove_managed_environment(workspace: Path, name: str) -> bool:

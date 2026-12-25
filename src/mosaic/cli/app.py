@@ -81,13 +81,26 @@ def doctor(
         "--verify-gpu",
         help="Run a lightweight compute smoke test on each visible GPU in the workload interpreter.",
     ),
+    assigned_gpus: int | None = typer.Option(
+        None,
+        "--assigned-gpus",
+        min=0,
+        help="Optional platform-assigned GPU count declared for this container.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON snapshot to stdout."),
 ) -> None:
     """Inspect the current ROCm container read-only."""
+    if no_gpu_probes and verify_gpu:
+        _emit_error(
+            "Options --no-gpu-probes and --verify-gpu are mutually exclusive.",
+            code="conflicting_options",
+            json_output=json_output,
+        )
     snapshot = discover_runtime(
         workspace_path=workspace,
         skip_gpu_probes=no_gpu_probes,
         verify_gpu=verify_gpu,
+        assigned_gpus=assigned_gpus,
         workload_python=workload_python,
     )
     if json_output:
