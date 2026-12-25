@@ -61,25 +61,96 @@ def test_offline_report_rejects_occupied_dir_and_preserves_unrelated_files(tmp_p
         except ValueError:
             pass
 
-        # Explicit overwrite updates report-owned files while preserving unrelated sentinel.
-        index_a = build_offline_report(ledger, "run-a", out_dir, overwrite=True)
+        # Fresh export to a clean directory succeeds and establishes a MOSAIC manifest.
+        fresh_dir = tmp_path / "fresh-report"
+        index_a = build_offline_report(ledger, "run-a", fresh_dir)
         html_a = index_a.read_text(encoding="utf-8")
         assert "<script>alert(1)</script>" not in html_a
-        assert sentinel.read_text(encoding="utf-8") == "unrelated user note"
-        manifest_a = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        manifest_a = json.loads((fresh_dir / "manifest.json").read_text(encoding="utf-8"))
         assert any(f["relative_path"] == "environment.json" for f in manifest_a["files"])
 
+        # Add an unrelated file next to the valid MOSAIC report.
+        extra_note = fresh_dir / "keep-me.txt"
+        extra_note.write_text("unrelated user note", encoding="utf-8")
+
         # Exporting run-b (with no runtime_snapshot) with overwrite removes stale
-        # environment.json while still keeping the unrelated sentinel intact.
+        # owned environment.json while keeping the unrelated note intact.
         ledger.create_run("run-b", metadata={"env_fingerprint": "deadbeef"})
-        build_offline_report(ledger, "run-b", out_dir, overwrite=True)
-        manifest_b = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        build_offline_report(ledger, "run-b", fresh_dir, overwrite=True)
+        manifest_b = json.loads((fresh_dir / "manifest.json").read_text(encoding="utf-8"))
         assert all(f["relative_path"] != "environment.json" for f in manifest_b["files"])
-        assert not (out_dir / "data" / "environment.json").exists()
-        assert sentinel.read_text(encoding="utf-8") == "unrelated user note"
-        html_b = (out_dir / "index.html").read_text(encoding="utf-8")
+        assert not (fresh_dir / "data" / "environment.json").exists()
+        assert extra_note.read_text(encoding="utf-8") == "unrelated user note"
+        html_b = (fresh_dir / "index.html").read_text(encoding="utf-8")
         assert "deadbeef" in html_b
         assert "unknown" in html_b
+
+
+def test_overwrite_refuses_non_mosaic_html_and_environment_json(tmp_path: Path) -> None:
+    db_path = tmp_path / "mosaic.db"
+    out_dir = tmp_path / "unrelated"
+    (out_dir / "data").mkdir(parents=True)
+    html_file = out_dir / "index.html"
+    env_file = out_dir / "data" / "environment.json"
+    html_file.write_text("<html>user site</html>", encoding="utf-8")
+    env_file.write_text('{"custom": true}', encoding="utf-8")
+
+    with RunLedger(db_path) as ledger:
+        ledger.create_run("run-legacy", metadata={"env_fingerprint": "abcd"})
+        try:
+            build_offline_report(ledger, "run-legacy", out_dir, overwrite=True)
+            raise AssertionError("Expected FileExistsError without prior MOSAIC manifest")
+        except FileExistsError:
+            pass
+
+    assert html_file.read_text(encoding="utf-8") == "<html>user site</html>"
+    assert env_file.read_text(encoding="utf-8") == '{"custom": true}'
+
+
+def test_failed_overwrite_restores_previous_report_byte_for_byte(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db_path = tmp_path / "mosaic.db"
+    out_dir = tmp_path / "report"
+    snapshot = discover_runtime(
+        tmp_path,
+        skip_gpu_probes=True,
+        env={},
+        rocm_root=tmp_path / "no-rocm",
+        frameworks={},
+        container_marker_exists=True,
+    )
+    with RunLedger(db_path) as ledger:
+        ledger.create_run("run-a", runtime_snapshot=snapshot)
+        ledger.create_run("run-b", metadata={"env_fingerprint": "bbbb"})
+        build_offline_report(ledger, "run-a", out_dir)
+
+        before = {
+            p.relative_to(out_dir).as_posix(): p.read_bytes()
+            for p in sorted(out_dir.rglob("*"))
+            if p.is_file()
+        }
+
+        real_replace = Path.replace
+
+        def fail_on_index(self: Path, target: Path):
+            if target.name == "index.html" and target.parent == out_dir.resolve():
+                raise OSError("Simulated I/O error replacing index.html")
+            return real_replace(self, target)
+
+        monkeypatch.setattr(Path, "replace", fail_on_index)
+        try:
+            build_offline_report(ledger, "run-b", out_dir, overwrite=True)
+            raise AssertionError("Expected OSError during simulated publish failure")
+        except OSError:
+            pass
+
+        after = {
+            p.relative_to(out_dir).as_posix(): p.read_bytes()
+            for p in sorted(out_dir.rglob("*"))
+            if p.is_file()
+        }
+        assert after == before
 
 
 def test_report_export_preserves_recorded_env_after_env_change(

@@ -170,7 +170,14 @@ def validate_verification_against_contract(
     verification: VerificationResult,
     contract: OptimizationContract,
 ) -> list[str]:
-    """Return a list of contract violations preventing `verification` from passing."""
+    """Return a list of contract violations preventing `verification` from passing.
+
+    Checks structural completeness, finite metric bounds, and hard constraint
+    thresholds across the union of `contract.constraints.required_points` and
+    `contract.objective.point`. Promotion-level decisions (minimum useful gain
+    from confidence lower bounds and Pareto selection) are evaluated separately
+    by the promotion policy when emitting a `PromotionDecision`.
+    """
     errors: list[str] = []
     if verification.contract_ref != contract.id:
         errors.append(
@@ -212,7 +219,11 @@ def validate_verification_against_contract(
                     f"{contract.constraints.max_quality_drop:.4f}"
                 )
 
-    required_points = contract.constraints.required_points or list(verification.points.keys())
+    required_points = list(dict.fromkeys(contract.constraints.required_points))
+    if contract.objective.point is not None and contract.objective.point not in required_points:
+        required_points.append(contract.objective.point)
+    if not required_points:
+        required_points = list(verification.points.keys())
     if not required_points:
         errors.append("Verification has no workload points to validate.")
 
@@ -241,8 +252,11 @@ def validate_verification_against_contract(
 
         if "error_rate" in cand:
             err_rate = _finite_number(cand.get("error_rate"))
-            if err_rate is None:
-                errors.append(f"Non-finite error_rate at point: {point_id}")
+            if err_rate is None or err_rate < 0.0 or err_rate > 1.0:
+                errors.append(
+                    f"Invalid error_rate {cand.get('error_rate')!r} at point: {point_id} "
+                    "(must be finite in [0, 1])"
+                )
             elif err_rate > contract.constraints.max_error_rate:
                 errors.append(
                     f"Error rate {err_rate:.4f} exceeds max_error_rate "
@@ -251,18 +265,21 @@ def validate_verification_against_contract(
         else:
             errors.append(f"Missing required error_rate at point: {point_id}")
 
-        if "output_tokens_per_second" in ref or "output_tokens_per_second" in cand:
-            ref_tps = _finite_number(ref.get("output_tokens_per_second"))
-            cand_tps = _finite_number(cand.get("output_tokens_per_second"))
-            if ref_tps is None or cand_tps is None or ref_tps <= 0:
-                errors.append(f"Missing or invalid throughput at point: {point_id}")
-            else:
-                tps_drop = (ref_tps - cand_tps) / ref_tps
-                if tps_drop > contract.constraints.max_throughput_relative_drop:
-                    errors.append(
-                        f"Throughput drop {tps_drop:.4f} exceeds max_throughput_relative_drop "
-                        f"{contract.constraints.max_throughput_relative_drop:.4f} at point: {point_id}"
-                    )
+        # Always require throughput on every validated point when max_throughput_relative_drop
+        # is declared on the contract (removing it from both sides must not bypass the gate).
+        ref_tps = _finite_number(ref.get("output_tokens_per_second"))
+        cand_tps = _finite_number(cand.get("output_tokens_per_second"))
+        if ref_tps is None or cand_tps is None or ref_tps <= 0 or cand_tps < 0:
+            errors.append(
+                f"Missing or invalid required output_tokens_per_second at point: {point_id}"
+            )
+        else:
+            tps_drop = (ref_tps - cand_tps) / ref_tps
+            if tps_drop > contract.constraints.max_throughput_relative_drop:
+                errors.append(
+                    f"Throughput drop {tps_drop:.4f} exceeds max_throughput_relative_drop "
+                    f"{contract.constraints.max_throughput_relative_drop:.4f} at point: {point_id}"
+                )
 
         if contract.constraints.max_p99_latency_relative_increase is not None:
             max_inc = contract.constraints.max_p99_latency_relative_increase

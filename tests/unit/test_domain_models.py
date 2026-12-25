@@ -186,10 +186,14 @@ def test_verification_rejects_contradictory_pass_verdicts() -> None:
     [
         "null_p99",
         "omit_primary_throughput",
+        "omit_long_throughput_both_sides",
+        "missing_objective_point",
         "p99_spike_1600",
         "p99_upper_bound_1_1",
         "quality_drop_to_0_20",
         "error_rate_0_80",
+        "error_rate_negative",
+        "error_rate_above_one",
         "paired_repeats_1",
     ],
 )
@@ -204,6 +208,12 @@ def test_contract_validation_rejects_single_field_violations(mutation: str) -> N
         raw_verify["points"]["short"]["candidate"]["p99_latency_ms"] = None
     elif mutation == "omit_primary_throughput":
         raw_verify["points"]["short"]["candidate"].pop("output_tokens_per_second")
+    elif mutation == "omit_long_throughput_both_sides":
+        raw_verify["points"]["long"]["reference"].pop("output_tokens_per_second")
+        raw_verify["points"]["long"]["candidate"].pop("output_tokens_per_second")
+    elif mutation == "missing_objective_point":
+        contract.constraints.required_points = ["long"]
+        raw_verify["points"].pop("short")
     elif mutation == "p99_spike_1600":
         raw_verify["points"]["short"]["candidate"]["p99_latency_ms"] = 1600
     elif mutation == "p99_upper_bound_1_1":
@@ -212,6 +222,10 @@ def test_contract_validation_rejects_single_field_violations(mutation: str) -> N
         raw_verify["quality"]["candidate_score"] = 0.20
     elif mutation == "error_rate_0_80":
         raw_verify["points"]["short"]["candidate"]["error_rate"] = 0.80
+    elif mutation == "error_rate_negative":
+        raw_verify["points"]["short"]["candidate"]["error_rate"] = -0.1
+    elif mutation == "error_rate_above_one":
+        raw_verify["points"]["short"]["candidate"]["error_rate"] = 1.2
     elif mutation == "paired_repeats_1":
         raw_verify["paired_repeats"] = 1
 
