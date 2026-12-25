@@ -113,6 +113,24 @@ def test_managed_env_lifecycle_ownership_and_lock_integrity(tmp_path: Path) -> N
         return ProbeCommandOutput(0, "Successfully installed demo-pkg-1.0.0\n")
 
     def fake_probe(cmd: list[str]) -> ProbeCommandOutput:
+        if '"probe_id": "python_info"' in cmd[2]:
+            return ProbeCommandOutput(
+                0,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "probe_id": "python_info",
+                        "status": "ok",
+                        "observed": {
+                            "python_version": rec.python_version,
+                            "python_executable": rec.python_executable,
+                            "prefix": str(ws / "environments" / "baseline"),
+                            "base_prefix": "/usr",
+                            "is_venv": True,
+                        },
+                    }
+                ),
+            )
         if '"probe_id": "package_inventory"' in cmd[2]:
             return ProbeCommandOutput(
                 0,
@@ -217,3 +235,198 @@ def test_cli_env_commands(tmp_path: Path) -> None:
     assert out.is_file()
     with pytest.raises(FileExistsError):
         export_environment(ws, "baseline", out)
+
+
+def test_env_verify_never_dispatches_smoke_when_visibility_fails_or_allocation_short(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    create_managed_environment(ws, "gputest", with_pip=False)
+
+    smoke_calls = 0
+
+    def make_runner(vis_status: str, vis_count: int):
+        def fake(cmd: list[str]) -> ProbeCommandOutput:
+            nonlocal smoke_calls
+            s = cmd[2]
+            if '"probe_id": "python_info"' in s:
+                import platform
+
+                return ProbeCommandOutput(
+                    0,
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "probe_id": "python_info",
+                            "status": "ok",
+                            "observed": {
+                                "python_version": platform.python_version(),
+                                "python_executable": cmd[0],
+                                "prefix": str(ws / "environments" / "gputest"),
+                                "base_prefix": "/usr",
+                                "is_venv": True,
+                            },
+                        }
+                    ),
+                )
+            if '"probe_id": "package_inventory"' in s:
+                return ProbeCommandOutput(
+                    0,
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "probe_id": "package_inventory",
+                            "status": "ok",
+                            "observed": {"packages": {}},
+                        }
+                    ),
+                )
+            if '"probe_id": "gpu_visibility"' in s:
+                return ProbeCommandOutput(
+                    0,
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "probe_id": "gpu_visibility",
+                            "status": vis_status,
+                            "observed": {
+                                "visible_count": vis_count if vis_status == "ok" else None,
+                                "devices": [],
+                                "backend": "HIP",
+                            },
+                        }
+                    ),
+                )
+            if '"probe_id": "gpu_smoke"' in s:
+                smoke_calls += 1
+                raise AssertionError("gpu_smoke must NOT be called!")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        return fake
+
+    r_fail = verify_environment(ws, "gputest", verify_gpu=True, runner=make_runner("failed", 2))
+    assert r_fail["status"] == "failed"
+    assert smoke_calls == 0
+
+    r_short = verify_environment(
+        ws, "gputest", verify_gpu=True, assigned_gpus=1, runner=make_runner("ok", 2)
+    )
+    assert r_short["status"] == "failed"
+    assert r_short["gpu_smoke"]["status"] == "skipped"
+    assert smoke_calls == 0
+
+
+def test_install_refuses_missing_pyvenv_cfg_and_redacts_source_urls(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    rec = create_managed_environment(ws, "redact", with_pip=False)
+    env_dir = Path(rec.managed_path or "")
+
+    # 1. Missing pyvenv.cfg causes python_info probe to report wrong/non-venv prefix -> refused.
+    cfg = env_dir / "pyvenv.cfg"
+    saved_cfg = cfg.read_text(encoding="utf-8")
+    cfg.unlink()
+    pip_called = False
+
+    def should_not_install(_: list[str]) -> ProbeCommandOutput:
+        nonlocal pip_called
+        pip_called = True
+        return ProbeCommandOutput(0, "")
+
+    refused = install_dependencies(rec, ["demo"], runner=should_not_install)
+    assert refused.status == "refused"
+    assert pip_called is False
+    cfg.write_text(saved_cfg, encoding="utf-8")
+
+    # 2. Synthetic credentials and query markers are stripped from result, lock, and export.
+    secret_index = "https://user:synthetic-pass@example.invalid/simple?token=synthetic-query-marker"
+    secret_pkg = "demo @ https://tok:synthetic-tok@example.invalid/demo.whl?sig=synthetic-sig"
+
+    def ok_pip(_: list[str]) -> ProbeCommandOutput:
+        return ProbeCommandOutput(0, f"Using index {secret_index}\n")
+
+    def fake_probe(cmd: list[str]) -> ProbeCommandOutput:
+        if '"probe_id": "python_info"' in cmd[2]:
+            return ProbeCommandOutput(
+                0,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "probe_id": "python_info",
+                        "status": "ok",
+                        "observed": {
+                            "python_version": rec.python_version,
+                            "python_executable": rec.python_executable,
+                            "prefix": str(env_dir),
+                            "base_prefix": "/usr",
+                            "is_venv": True,
+                        },
+                    }
+                ),
+            )
+        return ProbeCommandOutput(
+            0,
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "probe_id": "package_inventory",
+                    "status": "ok",
+                    "observed": {"packages": {"demo": "1.0.0"}},
+                }
+            ),
+        )
+
+    res = install_dependencies(
+        rec, [secret_pkg], index_url=secret_index, runner=ok_pip, probe_runner=fake_probe
+    )
+    assert res.status == "installed"
+    exported = export_environment(ws, "redact", tmp_path / "redact-export.json")
+    for text in (
+        json.dumps(res.model_dump(mode="json")),
+        Path(rec.lock_path or "").read_text(encoding="utf-8"),
+        exported.read_text(encoding="utf-8"),
+    ):
+        assert "synthetic-pass" not in text
+        assert "synthetic-query-marker" not in text
+        assert "synthetic-tok" not in text
+        assert "synthetic-sig" not in text
+
+
+def test_interrupted_lock_write_leaves_no_partial_lock_and_allows_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+
+    from mosaic.environments import lockfile as lf
+
+    ws = tmp_path / "ws"
+    real_fdopen = os.fdopen
+
+    class _PartialWriter:
+        def __init__(self, f):
+            self._f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self._f.__exit__(*args)
+
+        def write(self, data: str):
+            self._f.write(data[:15])
+            raise OSError("Simulated write interruption")
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(lf.os, "fdopen", lambda fd, *a, **kw: _PartialWriter(real_fdopen(fd, *a, **kw)))
+    with pytest.raises(OSError, match="Simulated write interruption"):
+        create_managed_environment(ws, "retryme", with_pip=False)
+
+    assert not (ws / "locks" / "retryme.json").exists()
+    assert not (ws / "environments" / "retryme").exists()
+    assert list_environments(ws) == []
+
+    monkeypatch.setattr(lf.os, "fdopen", real_fdopen)
+    rec = create_managed_environment(ws, "retryme", with_pip=False)
+    assert rec.name == "retryme"
+    assert [lk.name for lk in list_environments(ws)] == ["retryme"]

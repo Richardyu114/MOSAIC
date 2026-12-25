@@ -2,15 +2,38 @@
 
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from mosaic.environments.base import DependencyInstallResult, EnvironmentRecord
 from mosaic.environments.inventory import collect_package_inventory_result
 from mosaic.environments.lockfile import write_lockfile
 from mosaic.environments.python import verify_managed_ownership
 from mosaic.probes import ProbeCommandOutput, ProbeRunner
+from mosaic.probes.python_info import run_python_info_probe
+
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+
+
+def sanitize_url(url: str) -> str:
+    """Strip userinfo, query string, and fragment from a URL before recording/export."""
+    parts = urlsplit(url)
+    if not parts.scheme or not parts.netloc:
+        return url
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def sanitize_text(text: str) -> str:
+    """Redact credentials and query strings inside any URL embedded in `text`."""
+    return _URL_RE.sub(lambda m: sanitize_url(m.group(0)), text)
 
 
 def _default_install_runner(cmd: list[str]) -> ProbeCommandOutput:
@@ -39,20 +62,20 @@ def install_dependencies(
 ) -> DependencyInstallResult:
     """Install packages ONLY into a verified MOSAIC-managed environment.
 
-    Rechecks on-disk ownership before dispatching pip, refuses `existing` or
-    unverified environments, and on success re-freezes the full target inventory
-    and updates the environment lockfile with sanitized provenance and a new digest.
+    Rechecks on-disk ownership AND the target interpreter's effective `sys.prefix`
+    and venv identity before dispatching pip. Sanitizes URLs, userinfo, query
+    strings, and diagnostics in both the returned result and the refreshed lockfile.
     """
     if record.mode != "managed" or not record.managed_path:
         return DependencyInstallResult(
             environment_name=record.name,
             status="refused",
-            requested_packages=list(packages),
+            requested_packages=[sanitize_text(p) for p in packages],
             error="Refusing to modify an existing user environment; create a managed environment first.",
         )
 
     try:
-        verify_managed_ownership(
+        managed_dir = verify_managed_ownership(
             Path(record.managed_path),
             record.name,
             python_executable=record.python_executable,
@@ -61,8 +84,37 @@ def install_dependencies(
         return DependencyInstallResult(
             environment_name=record.name,
             status="refused",
-            requested_packages=list(packages),
-            error=str(exc),
+            requested_packages=[sanitize_text(p) for p in packages],
+            error=sanitize_text(str(exc)),
+        )
+
+    # Confirm the interpreter's effective runtime prefix matches the managed venv
+    # (fails closed if pyvenv.cfg is missing or altered).
+    py_res = run_python_info_probe(record.python_executable, runner=probe_runner)
+    if py_res.status != "ok":
+        return DependencyInstallResult(
+            environment_name=record.name,
+            status="refused",
+            requested_packages=[sanitize_text(p) for p in packages],
+            error=sanitize_text(
+                f"Interpreter probe failed before install: {py_res.error or py_res.status}"
+            ),
+        )
+    is_venv = bool(py_res.observed.get("is_venv"))
+    actual_prefix = py_res.observed.get("prefix")
+    if (
+        not is_venv
+        or not isinstance(actual_prefix, str)
+        or os.path.abspath(actual_prefix) != os.path.abspath(str(managed_dir))
+    ):
+        return DependencyInstallResult(
+            environment_name=record.name,
+            status="refused",
+            requested_packages=[sanitize_text(p) for p in packages],
+            error=(
+                f"Interpreter active prefix '{actual_prefix}' (is_venv={is_venv}) "
+                f"does not match managed environment '{managed_dir}'."
+            ),
         )
 
     if not packages:
@@ -81,21 +133,26 @@ def install_dependencies(
         cmd.extend(["--find-links", str(find_links)])
     cmd.extend(packages)
 
+    safe_packages = [sanitize_text(p) for p in packages]
+    safe_index_url = sanitize_url(index_url) if index_url else None
+    safe_cmd = [sanitize_text(part) for part in cmd]
+
     run_cmd = runner or _default_install_runner
     out = run_cmd(cmd)
     if out.returncode != 0:
         return DependencyInstallResult(
             environment_name=record.name,
             status="failed",
-            requested_packages=list(packages),
-            command=cmd,
+            requested_packages=safe_packages,
+            command=safe_cmd,
             returncode=out.returncode,
-            error=(out.stderr or out.stdout or f"pip exited with code {out.returncode}").strip(),
-            stdout_tail=out.stdout[-2000:],
-            stderr_tail=out.stderr[-2000:],
+            error=sanitize_text(
+                (out.stderr or out.stdout or f"pip exited with code {out.returncode}").strip()
+            ),
+            stdout_tail=sanitize_text(out.stdout[-2000:]),
+            stderr_tail=sanitize_text(out.stderr[-2000:]),
         )
 
-    # Re-read full target inventory and update lockfile on success.
     inv_ok, new_packages, inv_warnings = collect_package_inventory_result(
         record.python_executable, packages=None, runner=probe_runner
     )
@@ -103,23 +160,23 @@ def install_dependencies(
         return DependencyInstallResult(
             environment_name=record.name,
             status="failed",
-            requested_packages=list(packages),
-            command=cmd,
+            requested_packages=safe_packages,
+            command=safe_cmd,
             returncode=0,
-            error=(
+            error=sanitize_text(
                 "Packages installed but refreshing lockfile inventory failed: "
                 + ("; ".join(inv_warnings) or "probe failed")
             ),
-            stdout_tail=out.stdout[-2000:],
-            stderr_tail=out.stderr[-2000:],
+            stdout_tail=sanitize_text(out.stdout[-2000:]),
+            stderr_tail=sanitize_text(out.stderr[-2000:]),
         )
 
     provenance_entry = {
         "action": "pip_install",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "requested_packages": list(packages),
+        "requested_packages": safe_packages,
         "no_index": no_index,
-        "index_url": index_url,
+        "index_url": safe_index_url,
         "find_links": str(find_links) if find_links is not None else None,
     }
     record.packages = new_packages
@@ -133,10 +190,10 @@ def install_dependencies(
     return DependencyInstallResult(
         environment_name=record.name,
         status="installed",
-        requested_packages=list(packages),
-        command=cmd,
+        requested_packages=safe_packages,
+        command=safe_cmd,
         returncode=0,
-        stdout_tail=out.stdout[-2000:],
-        stderr_tail=out.stderr[-2000:],
+        stdout_tail=sanitize_text(out.stdout[-2000:]),
+        stderr_tail=sanitize_text(out.stderr[-2000:]),
         updated_lock_digest=updated_digest,
     )

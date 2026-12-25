@@ -1,9 +1,11 @@
-"""Deterministic JSON lockfile writer/reader with digest verification."""
+"""Deterministic JSON lockfile writer/reader with digest verification and atomic no-clobber create."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -64,19 +66,32 @@ def write_lockfile(
     *,
     exclusive: bool = False,
 ) -> EnvironmentLock:
-    """Write a lockfile atomically; with `exclusive=True`, refuse to clobber an existing file."""
+    """Write a lockfile atomically via a unique sibling temp file.
+
+    When `exclusive=True`, publishes using `os.link()` so an interrupted write
+    never leaves a partial file at `lock_path` and an existing lock is never clobbered.
+    """
     lock = build_lock(record)
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(lock.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
-    if exclusive:
-        with lock_path.open("x", encoding="utf-8") as handle:
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{lock_path.name}.", suffix=".tmp", dir=str(lock_path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(serialized)
+            handle.flush()
+        if exclusive:
+            os.link(tmp_path, lock_path)
+        else:
+            tmp_path.replace(lock_path)
         return lock
-    tmp = lock_path.with_suffix(lock_path.suffix + ".tmp")
-    tmp.write_text(serialized, encoding="utf-8")
-    tmp.replace(lock_path)
-    return lock
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def read_lockfile(lock_path: Path) -> EnvironmentLock:

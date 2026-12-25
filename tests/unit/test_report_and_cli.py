@@ -149,6 +149,23 @@ def test_report_export_preserves_recorded_env_after_env_change(
     assert res_init_again.exit_code == 0
     assert "already initialized" in res_init_again.stdout
 
+    # Explicit verification on an existing run_id is rejected rather than silently discarded.
+    res_init_verify = runner.invoke(
+        app,
+        [
+            "init",
+            "--workspace",
+            str(ws),
+            "--run-id",
+            "run-env",
+            "--verify-gpu",
+            "--assigned-gpus",
+            "2",
+        ],
+    )
+    assert res_init_verify.exit_code == 1
+    assert "already exists" in res_init_verify.stdout
+
     # Change environment between init and export.
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
     res_rep = runner.invoke(

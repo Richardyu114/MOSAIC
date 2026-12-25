@@ -28,6 +28,7 @@ from mosaic.probes import ProbeRunner
 from mosaic.probes.gpu_smoke import run_gpu_smoke_probe
 from mosaic.probes.gpu_visibility import run_gpu_visibility_probe
 from mosaic.probes.python_info import run_python_info_probe
+from mosaic.runtime.discovery import evaluate_compute_precheck
 
 
 def list_environments(workspace: Path) -> list[EnvironmentLock]:
@@ -46,6 +47,7 @@ def verify_environment(
     name: str,
     *,
     verify_gpu: bool = False,
+    assigned_gpus: int | None = None,
     runner: ProbeRunner | None = None,
 ) -> dict:
     """Verify a lockfile-backed environment (integrity, interpreter, full inventory, optional GPU)."""
@@ -144,10 +146,31 @@ def verify_environment(
         vis = run_gpu_visibility_probe(py_exe, runner=runner)
         gpu_visibility = vis.model_dump(mode="json")
         warnings.extend(vis.warnings)
-        smoke = run_gpu_smoke_probe(py_exe, runner=runner)
-        gpu_smoke = smoke.model_dump(mode="json")
-        warnings.extend(smoke.warnings)
-        gpu_ok = vis.status == "ok" and smoke.status == "ok"
+        vis_ok = vis.status == "ok"
+        vis_count = vis.observed.get("visible_count") if vis_ok else None
+        allowed, fallback_status, skip_reason = evaluate_compute_precheck(
+            visibility_verified=vis_ok and isinstance(vis_count, int),
+            visible_count=vis_count if isinstance(vis_count, int) else None,
+            assigned_gpus=assigned_gpus,
+        )
+        if not allowed:
+            if skip_reason:
+                warnings.append(skip_reason)
+            gpu_smoke = {
+                "schema_version": 1,
+                "probe_id": "gpu_smoke",
+                "probe_version": "1",
+                "status": fallback_status,
+                "observed": {"verified_count": None, "results": []},
+                "warnings": [skip_reason] if skip_reason else [],
+                "error": None,
+            }
+            gpu_ok = False
+        else:
+            smoke = run_gpu_smoke_probe(py_exe, runner=runner)
+            gpu_smoke = smoke.model_dump(mode="json")
+            warnings.extend(smoke.warnings)
+            gpu_ok = vis_ok and smoke.status == "ok"
 
     ok = not python_version_mismatch and not drifts and not extras and gpu_ok
     return {

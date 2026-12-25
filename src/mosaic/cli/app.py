@@ -223,16 +223,16 @@ def init(
         )
     ws = workspace.resolve()
     target_ledger = ledger_path if ledger_path is not None else ws / DEFAULT_LEDGER_PATH
-    snapshot = discover_runtime(
-        workspace_path=ws,
-        skip_gpu_probes=no_gpu_probes,
-        verify_gpu=verify_gpu,
-        assigned_gpus=assigned_gpus,
-        workload_python=workload_python,
-    )
     with RunLedger(target_ledger) as ledger:
         try:
             existing = ledger.get_run(run_id)
+            if verify_gpu or assigned_gpus is not None:
+                _emit_error(
+                    f"Run '{existing.run_id}' already exists; use a new --run-id to record "
+                    "fresh verification observations.",
+                    code="run_already_exists",
+                    json_output=False,
+                )
             console.print(
                 f"Workspace ledger already initialized at [bold]{target_ledger}[/bold]"
             )
@@ -243,6 +243,14 @@ def init(
         except KeyError:
             pass
 
+    snapshot = discover_runtime(
+        workspace_path=ws,
+        skip_gpu_probes=no_gpu_probes,
+        verify_gpu=verify_gpu,
+        assigned_gpus=assigned_gpus,
+        workload_python=workload_python,
+    )
+    with RunLedger(target_ledger) as ledger:
         record = ledger.create_run(
             run_id,
             phase="intake",
@@ -256,6 +264,11 @@ def init(
         )
     console.print(f"Initialized ledger at [bold]{target_ledger}[/bold]")
     console.print(f"Created run [bold]{record.run_id}[/bold] (state={record.state.value})")
+    if verify_gpu and snapshot.devices.gpu_smoke != "passed":
+        console.print(
+            f"[red]GPU verification did not pass:[/red] gpu_smoke={snapshot.devices.gpu_smoke}"
+        )
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -449,11 +462,19 @@ def env_verify(
     verify_gpu: bool = typer.Option(
         False, "--verify-gpu", help="Run GPU visibility and smoke probes."
     ),
+    assigned_gpus: int | None = typer.Option(
+        None,
+        "--assigned-gpus",
+        min=0,
+        help="Optional platform-assigned GPU count declared for this container.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON report to stdout."),
 ) -> None:
     """Verify a lockfile-backed environment (and optionally run GPU smoke tests)."""
     try:
-        report = verify_environment(workspace, name, verify_gpu=verify_gpu)
+        report = verify_environment(
+            workspace, name, verify_gpu=verify_gpu, assigned_gpus=assigned_gpus
+        )
     except FileNotFoundError as exc:
         _emit_error(str(exc), code="env_not_found", json_output=json_output)
 

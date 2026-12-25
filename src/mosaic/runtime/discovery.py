@@ -206,6 +206,39 @@ def _parse_amd_smi_devices(stdout: str) -> list[dict[str, Any]]:
     return devices
 
 
+def evaluate_compute_precheck(
+    *,
+    visibility_verified: bool,
+    visible_count: int | None,
+    assigned_gpus: int | None,
+) -> tuple[bool, str, str | None]:
+    """Shared pre-dispatch guard for compute smoke probes across doctor, init, and env verify.
+
+    Returns `(allowed, fallback_status, reason)`.
+    """
+    if not visibility_verified or visible_count is None:
+        return (
+            False,
+            "unknown",
+            "Skipping GPU smoke verification because runtime device visibility is unverified.",
+        )
+    if assigned_gpus is not None and assigned_gpus == 0:
+        return (
+            False,
+            "skipped",
+            "Skipping GPU smoke verification: platform assigned 0 GPUs.",
+        )
+    if assigned_gpus is not None and assigned_gpus < visible_count:
+        return (
+            False,
+            "skipped",
+            f"Skipping GPU smoke verification: allocation mismatch "
+            f"(assigned={assigned_gpus} < runtime_visible={visible_count}) "
+            "and no mapping identifies which devices belong to this grant.",
+        )
+    return True, "pending", None
+
+
 def check_device_sufficiency(
     snapshot: RuntimeSnapshot,
     required_gpus: int,
@@ -398,23 +431,15 @@ def discover_runtime(
             device_info.visibility_failure_reason = "probe_unavailable"
 
         if verify_gpu:
-            if not device_info.visibility_verified or device_info.visible is None:
-                device_info.gpu_smoke = "unknown"
-                warnings.append(
-                    "Skipping GPU smoke verification because runtime device visibility is unverified."
-                )
-            elif assigned_gpus is not None and assigned_gpus == 0:
-                device_info.gpu_smoke = "skipped"
-                warnings.append(
-                    "Skipping GPU smoke verification: platform assigned 0 GPUs."
-                )
-            elif assigned_gpus is not None and assigned_gpus < device_info.visible:
-                device_info.gpu_smoke = "skipped"
-                warnings.append(
-                    f"Skipping GPU smoke verification: allocation mismatch "
-                    f"(assigned={assigned_gpus} < runtime_visible={device_info.visible}) "
-                    "and no mapping identifies which devices belong to this grant."
-                )
+            allowed, fallback_status, skip_reason = evaluate_compute_precheck(
+                visibility_verified=device_info.visibility_verified,
+                visible_count=device_info.visible,
+                assigned_gpus=assigned_gpus,
+            )
+            if not allowed:
+                device_info.gpu_smoke = fallback_status  # type: ignore[assignment]
+                if skip_reason:
+                    warnings.append(skip_reason)
             else:
                 smoke = run_gpu_smoke_probe(wl_exe, runner=_probe_adapter)
                 warnings.extend(smoke.warnings)
