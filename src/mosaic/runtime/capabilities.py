@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -15,9 +15,12 @@ class DeviceInfo(BaseModel):
     visible: int | None = Field(default=None, ge=0)
     visibility_verified: bool = False
     visibility_hints: dict[str, list[str]] = Field(default_factory=dict)
+    verified_count: int | None = Field(default=None, ge=0)
+    runtime_backend: str = "unknown"
     arch: list[str] = Field(default_factory=list)
     uuids: list[str] = Field(default_factory=list)
-    gpu_smoke: Literal["pending", "passed", "failed", "skipped"] = "pending"
+    gpu_smoke: Literal["pending", "passed", "failed", "skipped", "unknown"] = "pending"
+    verification_details: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class BaseEnvInfo(BaseModel):

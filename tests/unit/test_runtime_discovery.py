@@ -29,6 +29,18 @@ def test_discover_runtime_separates_inventory_and_visibility_hints(tmp_path: Pat
                 0,
                 "GPU 0\n  UUID: 0x0001\nGPU 1\n  UUID: 0x0002\n",
             )
+        if len(cmd) > 2 and '"probe_id": "gpu_visibility"' in cmd[2]:
+            return CommandOutput(
+                0,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "probe_id": "gpu_visibility",
+                        "status": "unavailable",
+                        "observed": {"visible_count": None, "devices": [], "backend": "unknown"},
+                    }
+                ),
+            )
         raise AssertionError(f"Unexpected command: {cmd}")
 
     snapshot = discover_runtime(
@@ -167,3 +179,67 @@ def test_discover_runtime_skip_gpu_probes_never_runs_gpu_commands(tmp_path: Path
     assert snapshot.devices.visible is None
     assert snapshot.devices.visibility_hints == {"HIP_VISIBLE_DEVICES": ["0", "1", "2", "3"]}
     assert any("--no-gpu-probes" in w for w in snapshot.warnings)
+
+
+def test_discover_runtime_verifies_visibility_and_gpu_smoke_with_mocks(tmp_path: Path) -> None:
+    def fake_runner(cmd: list[str]) -> CommandOutput:
+        if cmd[0] == "rocminfo":
+            return CommandOutput(0, "  Name:                    gfx942\n")
+        if cmd[0] == "amd-smi":
+            return CommandOutput(
+                0,
+                "GPU 0\n  UUID: 0x01\nGPU 1\n  UUID: 0x02\nGPU 2\n  UUID: 0x03\n",
+            )
+        script = cmd[2] if len(cmd) > 2 else ""
+        if '"probe_id": "gpu_visibility"' in script:
+            return CommandOutput(
+                0,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "probe_id": "gpu_visibility",
+                        "status": "ok",
+                        "observed": {
+                            "visible_count": 1,
+                            "backend": "HIP",
+                            "devices": [{"index": 0, "name": "MI325X", "arch": "gfx942"}],
+                        },
+                    }
+                ),
+            )
+        if '"probe_id": "gpu_smoke"' in script:
+            return CommandOutput(
+                0,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "probe_id": "gpu_smoke",
+                        "status": "ok",
+                        "observed": {
+                            "verified_count": 1,
+                            "results": [{"index": 0, "status": "passed", "checksum": 4096.0}],
+                        },
+                    }
+                ),
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    snapshot = discover_runtime(
+        tmp_path,
+        skip_gpu_probes=False,
+        verify_gpu=True,
+        command_runner=fake_runner,
+        which=lambda name: f"/opt/rocm/bin/{name}" if name in {"rocminfo", "amd-smi"} else None,
+        env={"HIP_VISIBLE_DEVICES": "0"},
+        rocm_root=tmp_path / "missing-rocm",
+        frameworks={"torch": "2.11.0+rocm"},
+        container_marker_exists=True,
+    )
+
+    assert snapshot.devices.inventory_count == 3
+    assert snapshot.devices.visibility_hints == {"HIP_VISIBLE_DEVICES": ["0"]}
+    assert snapshot.devices.visible == 1
+    assert snapshot.devices.visibility_verified is True
+    assert snapshot.devices.verified_count == 1
+    assert snapshot.devices.runtime_backend == "HIP"
+    assert snapshot.devices.gpu_smoke == "passed"

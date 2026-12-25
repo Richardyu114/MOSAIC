@@ -168,6 +168,7 @@ def discover_runtime(
     workspace_path: str | Path = ".",
     *,
     skip_gpu_probes: bool = False,
+    verify_gpu: bool = False,
     workload_python: str | Path | None = None,
     command_runner: CommandRunner | None = None,
     which: Callable[[str], str | None] = _default_which,
@@ -229,6 +230,8 @@ def discover_runtime(
 
     if skip_gpu_probes:
         warnings.append("GPU probes skipped (--no-gpu-probes); device state is unverified.")
+        if verify_gpu:
+            warnings.append("--verify-gpu ignored because --no-gpu-probes is set.")
     else:
         if which("rocminfo"):
             out = run_cmd(["rocminfo"])
@@ -245,6 +248,58 @@ def discover_runtime(
                     device_info.inventory_count = len(uuids)
             else:
                 warnings.append(f"amd-smi exited with code {out.returncode}")
+
+        # Verify actual runtime GPU visibility inside the selected workload interpreter.
+        from mosaic.probes import ProbeCommandOutput
+        from mosaic.probes.gpu_smoke import run_gpu_smoke_probe
+        from mosaic.probes.gpu_visibility import run_gpu_visibility_probe
+
+        def _probe_adapter(cmd: list[str]) -> ProbeCommandOutput:
+            res = run_cmd(cmd)
+            return ProbeCommandOutput(res.returncode, res.stdout, res.stderr)
+
+        vis = run_gpu_visibility_probe(wl_exe, runner=_probe_adapter)
+        warnings.extend(vis.warnings)
+        if vis.status == "ok":
+            count = vis.observed.get("visible_count")
+            if isinstance(count, int):
+                device_info.visible = count
+                device_info.visibility_verified = True
+            backend = vis.observed.get("backend")
+            if isinstance(backend, str) and backend:
+                device_info.runtime_backend = backend
+            if not device_info.arch:
+                archs = sorted(
+                    {
+                        str(d["arch"])
+                        for d in vis.observed.get("devices", [])
+                        if isinstance(d, dict) and d.get("arch")
+                    }
+                )
+                if archs:
+                    device_info.arch = archs
+        elif vis.status == "failed" and vis.error:
+            warnings.append(f"Runtime GPU visibility probe failed: {vis.error}")
+
+        if verify_gpu:
+            smoke = run_gpu_smoke_probe(wl_exe, runner=_probe_adapter)
+            warnings.extend(smoke.warnings)
+            if smoke.status == "ok":
+                device_info.gpu_smoke = "passed"
+                vc = smoke.observed.get("verified_count")
+                if isinstance(vc, int):
+                    device_info.verified_count = vc
+                device_info.verification_details = list(smoke.observed.get("results", []))
+            elif smoke.status == "unavailable":
+                device_info.gpu_smoke = "unknown"
+            else:
+                device_info.gpu_smoke = "failed"
+                vc = smoke.observed.get("verified_count")
+                if isinstance(vc, int):
+                    device_info.verified_count = vc
+                device_info.verification_details = list(smoke.observed.get("results", []))
+                if smoke.error:
+                    warnings.append(f"GPU smoke verification failed: {smoke.error}")
 
     if (
         device_info.inventory_count is not None

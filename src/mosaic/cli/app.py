@@ -10,17 +10,26 @@ from rich.console import Console
 from rich.table import Table
 
 from mosaic import __version__
+from mosaic.environments import (
+    create_managed_environment,
+    export_environment,
+    inspect_existing_environment,
+    list_environments,
+    verify_environment,
+)
 from mosaic.ledger.db import RunLedger
 from mosaic.reports.builder import allocate_export_dir, build_offline_report
 from mosaic.runtime.discovery import discover_runtime
 
 app = typer.Typer(
     name="mosaic",
-    help="In-container AMD inference optimization control plane (v0.1 skeleton).",
+    help="In-container AMD inference optimization control plane.",
     no_args_is_help=True,
 )
-report_app = typer.Typer(help="Export offline HTML reports from the Run Ledger.")
+report_app = typer.Typer(help="Export immutable offline HTML reports from the Run Ledger.")
+env_app = typer.Typer(help="Inspect and manage isolated workload Python environments.")
 app.add_typer(report_app, name="report")
+app.add_typer(env_app, name="env")
 
 console = Console()
 DEFAULT_STATE_DIR = Path(".mosaic")
@@ -65,7 +74,12 @@ def doctor(
     no_gpu_probes: bool = typer.Option(
         False,
         "--no-gpu-probes",
-        help="Skip invoking rocminfo/amd-smi (safe while GPUs are busy).",
+        help="Skip invoking rocminfo/amd-smi and runtime GPU probes (safe while GPUs are busy).",
+    ),
+    verify_gpu: bool = typer.Option(
+        False,
+        "--verify-gpu",
+        help="Run a lightweight compute smoke test on each visible GPU in the workload interpreter.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON snapshot to stdout."),
 ) -> None:
@@ -73,6 +87,7 @@ def doctor(
     snapshot = discover_runtime(
         workspace_path=workspace,
         skip_gpu_probes=no_gpu_probes,
+        verify_gpu=verify_gpu,
         workload_python=workload_python,
     )
     if json_output:
@@ -96,13 +111,6 @@ def doctor(
         + (f" ({snapshot.base.rocm_version})" if snapshot.base.rocm_version else ""),
     )
     table.add_row(
-        "Devices",
-        f"inventory={snapshot.devices.inventory_count if snapshot.devices.inventory_count is not None else 'unknown'}, "
-        f"visible={snapshot.devices.visible if snapshot.devices.visible is not None else 'unverified'}, "
-        f"hints={snapshot.devices.visibility_hints or '{}'}, "
-        f"smoke={snapshot.devices.gpu_smoke}",
-    )
-    table.add_row(
         "Frameworks",
         ", ".join(f"{k}={v}" for k, v in snapshot.base.frameworks.items()) or "none",
     )
@@ -123,6 +131,37 @@ def doctor(
         f"container_management={snapshot.policy.container_management}",
     )
     console.print(table)
+
+    gpu_table = Table(title="GPU Allocation")
+    gpu_table.add_column("Metric", style="bold")
+    gpu_table.add_column("Value")
+    d = snapshot.devices
+    hint_summary = (
+        ", ".join(f"{k}={len(v)}" for k, v in sorted(d.visibility_hints.items()))
+        if d.visibility_hints
+        else "unknown"
+    )
+    gpu_table.add_row(
+        "Platform Assigned", str(d.assigned) if d.assigned is not None else "unknown"
+    )
+    gpu_table.add_row(
+        "Management Inventory",
+        str(d.inventory_count) if d.inventory_count is not None else "unknown",
+    )
+    gpu_table.add_row("Visibility Hints", hint_summary)
+    gpu_table.add_row(
+        "Runtime Visible",
+        f"{d.visible} (verified={d.visibility_verified})" if d.visible is not None else "unknown",
+    )
+    gpu_table.add_row(
+        "Compute Verified",
+        str(d.verified_count) if d.verified_count is not None else "unknown",
+    )
+    gpu_table.add_row("Architecture", ", ".join(d.arch) or "unknown")
+    gpu_table.add_row("Runtime Backend", d.runtime_backend)
+    gpu_table.add_row("Verification", d.gpu_smoke.upper())
+    console.print(gpu_table)
+
     for warning in snapshot.warnings:
         console.print(f"[yellow]Warning:[/yellow] {warning}")
 
@@ -279,3 +318,131 @@ def report_export(
         typer.echo(json.dumps({"report": str(index_path), "run_id": run_id}))
     else:
         console.print(f"Exported offline report: [bold]{index_path}[/bold]")
+
+
+@env_app.command("inspect")
+def env_inspect(
+    python_executable: Path | None = typer.Option(
+        None,
+        "--python",
+        help="Path to the Python interpreter to inspect (defaults to current).",
+    ),
+    name: str = typer.Option("existing", "--name", help="Logical name for the snapshot."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON snapshot to stdout."),
+) -> None:
+    """Inspect an existing Python workload environment read-only."""
+    import sys
+
+    target = str(python_executable) if python_executable is not None else sys.executable
+    record = inspect_existing_environment(target, name=name)
+    if json_output:
+        typer.echo(json.dumps(record.model_dump(mode="json"), indent=2, ensure_ascii=False))
+        return
+
+    table = Table(title=f"Environment: {record.name} ({record.mode})")
+    table.add_column("Field", style="bold")
+    table.add_column("Value")
+    table.add_row("Python", f"{record.python_version} ({record.python_executable})")
+    table.add_row("PyTorch", record.torch_version or "not installed")
+    table.add_row("HIP", record.hip_version or "unknown")
+    table.add_row(
+        "Packages",
+        ", ".join(f"{k}={v}" for k, v in record.packages.items()) or "none",
+    )
+    console.print(table)
+    for w in record.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {w}")
+
+
+@env_app.command("list")
+def env_list(
+    workspace: Path = typer.Option(Path("."), "--workspace", help="Workspace directory."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON list to stdout."),
+) -> None:
+    """List workload environments with lockfiles in the workspace."""
+    locks = list_environments(workspace)
+    if json_output:
+        typer.echo(
+            json.dumps([lk.model_dump(mode="json") for lk in locks], indent=2, ensure_ascii=False)
+        )
+        return
+
+    table = Table(title="MOSAIC Environments")
+    table.add_column("Name", style="bold")
+    table.add_column("Mode")
+    table.add_column("Python")
+    table.add_column("Digest")
+    for lk in locks:
+        table.add_row(lk.name, lk.mode, lk.python_version, lk.digest)
+    console.print(table)
+
+
+@env_app.command("create")
+def env_create(
+    name: str = typer.Argument(..., help="Environment name under <workspace>/environments/."),
+    workspace: Path = typer.Option(Path("."), "--workspace", help="Workspace directory."),
+    system_site_packages: bool = typer.Option(
+        False,
+        "--system-site-packages",
+        help="Allow managed venv to reuse base system packages (read-only).",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON record to stdout."),
+) -> None:
+    """Create a managed isolated Python environment without modifying existing environments."""
+    try:
+        record = create_managed_environment(
+            workspace,
+            name,
+            system_site_packages=system_site_packages,
+        )
+    except (FileExistsError, ValueError) as exc:
+        _emit_error(str(exc), code="env_create_failed", json_output=json_output)
+
+    if json_output:
+        typer.echo(json.dumps(record.model_dump(mode="json"), indent=2, ensure_ascii=False))
+    else:
+        console.print(
+            f"Created managed environment [bold]{record.name}[/bold] at {record.managed_path}"
+        )
+
+
+@env_app.command("verify")
+def env_verify(
+    name: str = typer.Argument(..., help="Environment name to verify."),
+    workspace: Path = typer.Option(Path("."), "--workspace", help="Workspace directory."),
+    verify_gpu: bool = typer.Option(
+        False, "--verify-gpu", help="Run GPU visibility and smoke probes."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON report to stdout."),
+) -> None:
+    """Verify a lockfile-backed environment (and optionally run GPU smoke tests)."""
+    try:
+        report = verify_environment(workspace, name, verify_gpu=verify_gpu)
+    except FileNotFoundError as exc:
+        _emit_error(str(exc), code="env_not_found", json_output=json_output)
+
+    if json_output:
+        typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        console.print(f"Environment [bold]{name}[/bold]: {report['status'].upper()}")
+    if report["status"] != "passed":
+        raise typer.Exit(code=1)
+
+
+@env_app.command("export")
+def env_export(
+    name: str = typer.Argument(..., help="Environment name to export."),
+    output: Path = typer.Option(..., "--output", help="Destination JSON file path."),
+    workspace: Path = typer.Option(Path("."), "--workspace", help="Workspace directory."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON result to stdout."),
+) -> None:
+    """Export an environment lockfile JSON without overwriting existing files."""
+    try:
+        out_path = export_environment(workspace, name, output)
+    except (FileNotFoundError, FileExistsError) as exc:
+        _emit_error(str(exc), code="env_export_failed", json_output=json_output)
+
+    if json_output:
+        typer.echo(json.dumps({"name": name, "output": str(out_path)}))
+    else:
+        console.print(f"Exported environment lockfile: [bold]{out_path}[/bold]")
