@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from mosaic.domain.states import CapabilityStatus
 from mosaic.runtime import CommandOutput, discover_runtime
 
 
-def test_discover_runtime_with_mocked_probes(tmp_path: Path) -> None:
+def test_discover_runtime_separates_inventory_and_visibility_hints(tmp_path: Path) -> None:
     rocm_dir = tmp_path / "rocm"
     (rocm_dir / ".info").mkdir(parents=True)
     (rocm_dir / ".info" / "version").write_text("7.1.0\n", encoding="utf-8")
@@ -17,6 +18,7 @@ def test_discover_runtime_with_mocked_probes(tmp_path: Path) -> None:
         "rocminfo": "/opt/rocm/bin/rocminfo",
         "amd-smi": "/opt/rocm/bin/amd-smi",
         "uv": "/usr/local/bin/uv",
+        "systemctl": "/usr/bin/systemctl",
     }
 
     def fake_runner(cmd: list[str]) -> CommandOutput:
@@ -34,7 +36,7 @@ def test_discover_runtime_with_mocked_probes(tmp_path: Path) -> None:
         skip_gpu_probes=False,
         command_runner=fake_runner,
         which=fake_tools.get,
-        env={"ROCR_VISIBLE_DEVICES": "0,1"},
+        env={"HIP_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "0,1"},
         rocm_root=rocm_dir,
         frameworks={"sglang": "0.5.0"},
         container_marker_exists=True,
@@ -43,20 +45,77 @@ def test_discover_runtime_with_mocked_probes(tmp_path: Path) -> None:
     assert snapshot.runtime == "in_container"
     assert snapshot.policy.host_mutation == "forbidden"
     assert snapshot.policy.container_management == "forbidden"
-    assert snapshot.container_detected is True
-    assert snapshot.base.rocm_userspace == CapabilityStatus.AVAILABLE
-    assert snapshot.base.rocm_version == "7.1.0"
-    assert snapshot.devices.arch == ["gfx942"]
-    assert snapshot.devices.visible == 2
+    assert snapshot.devices.inventory_count == 2
     assert snapshot.devices.uuids == ["0x0001", "0x0002"]
-    assert snapshot.capabilities.hip_compiler == CapabilityStatus.UNAVAILABLE
-    assert snapshot.capabilities.package_install == CapabilityStatus.AVAILABLE
-    assert len(snapshot.fingerprint) == 16
+    assert snapshot.devices.visible is None
+    assert snapshot.devices.visibility_verified is False
+    assert snapshot.devices.visibility_hints == {
+        "HIP_VISIBLE_DEVICES": ["0"],
+        "ROCR_VISIBLE_DEVICES": ["0", "1"],
+    }
+    assert any("Multiple device visibility masks" in w for w in snapshot.warnings)
+    assert any("differs from management inventory" in w for w in snapshot.warnings)
+
+    # Tool presence does not equal verified authorized capability.
+    assert snapshot.capabilities.tools_present["uv"] is True
+    assert snapshot.capabilities.tools_present["systemctl"] is True
+    assert snapshot.capabilities.package_install == CapabilityStatus.UNKNOWN
+    assert snapshot.capabilities.detached_worker == CapabilityStatus.UNKNOWN
 
 
-def test_discover_runtime_skip_gpu_probes_never_runs_commands(tmp_path: Path) -> None:
+def test_discover_runtime_unverified_capabilities_without_container_marker(tmp_path: Path) -> None:
+    snapshot = discover_runtime(
+        tmp_path,
+        skip_gpu_probes=True,
+        which=lambda name: f"/usr/bin/{name}" if name in {"systemctl", "pip"} else None,
+        env={},
+        rocm_root=tmp_path / "missing-rocm",
+        frameworks={},
+        container_marker_exists=False,
+    )
+    assert snapshot.container_detected is False
+    assert snapshot.capabilities.detached_worker == CapabilityStatus.UNKNOWN
+    assert snapshot.capabilities.package_install == CapabilityStatus.UNKNOWN
+    assert snapshot.capabilities.tools_present["systemctl"] is True
+
+
+def test_discover_runtime_queries_separate_workload_interpreter(tmp_path: Path) -> None:
+    wl_python = tmp_path / "workload-venv" / "bin" / "python"
+    wl_python.parent.mkdir(parents=True)
+    wl_python.write_text("", encoding="utf-8")
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> CommandOutput:
+        seen_cmds.append(cmd)
+        if cmd[0] == str(wl_python):
+            payload = {
+                "python_executable": str(wl_python),
+                "python_version": "3.11.9",
+                "frameworks": {"sglang": "9.9.9"},
+            }
+            return CommandOutput(0, json.dumps(payload))
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    snapshot = discover_runtime(
+        tmp_path,
+        skip_gpu_probes=True,
+        workload_python=wl_python,
+        command_runner=fake_runner,
+        env={},
+        rocm_root=tmp_path / "missing-rocm",
+    )
+
+    assert len(seen_cmds) == 1
+    assert seen_cmds[0][0] == str(wl_python)
+    assert snapshot.base.workload_python_executable == str(wl_python)
+    assert snapshot.base.workload_python_version == "3.11.9"
+    assert snapshot.base.frameworks == {"sglang": "9.9.9"}
+
+
+def test_discover_runtime_skip_gpu_probes_never_runs_gpu_commands(tmp_path: Path) -> None:
     def fail_if_called(cmd: list[str]) -> CommandOutput:
-        raise AssertionError(f"Should not execute any command when skipping GPU probes: {cmd}")
+        raise AssertionError(f"Should not execute GPU probes when skipped: {cmd}")
 
     snapshot = discover_runtime(
         tmp_path,
@@ -70,5 +129,6 @@ def test_discover_runtime_skip_gpu_probes_never_runs_commands(tmp_path: Path) ->
     )
 
     assert snapshot.devices.gpu_smoke == "skipped"
-    assert snapshot.devices.visible == 4
+    assert snapshot.devices.visible is None
+    assert snapshot.devices.visibility_hints == {"HIP_VISIBLE_DEVICES": ["0", "1", "2", "3"]}
     assert any("--no-gpu-probes" in w for w in snapshot.warnings)

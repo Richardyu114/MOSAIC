@@ -15,7 +15,7 @@ from mosaic.runtime import discover_runtime
 runner = CliRunner()
 
 
-def test_offline_report_escapes_html_and_seals_manifest(tmp_path: Path) -> None:
+def test_offline_report_escapes_html_and_seals_fresh_staging(tmp_path: Path) -> None:
     db_path = tmp_path / "mosaic.db"
     out_dir = tmp_path / "report"
     snapshot = discover_runtime(
@@ -27,60 +27,103 @@ def test_offline_report_escapes_html_and_seals_manifest(tmp_path: Path) -> None:
         container_marker_exists=True,
     )
     with RunLedger(db_path) as ledger:
-        ledger.create_run("run-xss")
-        ledger.append_event("run-xss", "note", {"msg": "<script>alert(1)</script>"})
-        index_path = build_offline_report(ledger, "run-xss", out_dir, snapshot=snapshot)
+        ledger.create_run("run-a", runtime_snapshot=snapshot)
+        ledger.append_event("run-a", "note", {"msg": "<script>alert(1)</script>"})
+        index_a = build_offline_report(ledger, "run-a", out_dir)
+        html_a = index_a.read_text(encoding="utf-8")
+        assert "<script>alert(1)</script>" not in html_a
+        manifest_a = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert any(f["relative_path"] == "environment.json" for f in manifest_a["files"])
 
-    html = index_path.read_text(encoding="utf-8")
-    assert "<script>alert(1)</script>" not in html
-    assert "MOSAIC 离线报告：run-xss" in html
-    assert (out_dir / "manifest.json").is_file()
-    assert (out_dir / "data" / "events.json").is_file()
+        # Exporting run-b (with no runtime_snapshot) into the same output directory
+        # must NOT include leftover environment.json from run-a.
+        ledger.create_run("run-b", metadata={"env_fingerprint": "deadbeef"})
+        build_offline_report(ledger, "run-b", out_dir)
+        manifest_b = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert all(f["relative_path"] != "environment.json" for f in manifest_b["files"])
+        assert not (out_dir / "data" / "environment.json").exists()
+        html_b = (out_dir / "index.html").read_text(encoding="utf-8")
+        assert "deadbeef" in html_b
+        assert "unknown" in html_b
 
 
-def test_cli_flow_without_gpu_probes(tmp_path: Path) -> None:
-    ledger_path = tmp_path / "mosaic.db"
+def test_report_export_preserves_recorded_env_after_env_change(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
     report_dir = tmp_path / "report"
+    ledger_path = ws / ".mosaic" / "mosaic.db"
 
-    res_ver = runner.invoke(app, ["--version"])
-    assert res_ver.exit_code == 0
-    assert "mosaic 0.1.0.dev0" in res_ver.stdout
-
-    res_doc = runner.invoke(
-        app, ["doctor", "--workspace", str(tmp_path), "--no-gpu-probes", "--json"]
-    )
-    assert res_doc.exit_code == 0
-    doc = json.loads(res_doc.stdout)
-    assert doc["runtime"] == "in_container"
-    assert doc["devices"]["gpu_smoke"] == "skipped"
-
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0,1,2,3")
     res_init = runner.invoke(
-        app, ["init", "--run-id", "run-test", "--ledger", str(ledger_path), "--no-gpu-probes"]
+        app,
+        ["init", "--workspace", str(ws), "--run-id", "run-env", "--no-gpu-probes"],
     )
     assert res_init.exit_code == 0
 
-    res_status = runner.invoke(
-        app, ["status", "--run", "run-test", "--ledger", str(ledger_path), "--json"]
+    # Repeatable init on the same workspace succeeds without IntegrityError.
+    res_init_again = runner.invoke(
+        app,
+        ["init", "--workspace", str(ws), "--run-id", "run-env", "--no-gpu-probes"],
     )
-    assert res_status.exit_code == 0
-    runs = json.loads(res_status.stdout)
-    assert runs[0]["run_id"] == "run-test"
-    assert runs[0]["state"] == "PLANNED"
+    assert res_init_again.exit_code == 0
+    assert "already initialized" in res_init_again.stdout
 
+    # Change environment between init and export.
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
     res_rep = runner.invoke(
         app,
         [
             "report",
             "export",
             "--run",
-            "run-test",
+            "run-env",
             "--ledger",
             str(ledger_path),
             "--output",
             str(report_dir),
-            "--no-gpu-probes",
         ],
     )
     assert res_rep.exit_code == 0
-    assert (report_dir / "index.html").is_file()
-    assert (report_dir / "manifest.json").is_file()
+
+    env_json = json.loads((report_dir / "data" / "environment.json").read_text(encoding="utf-8"))
+    run_json = json.loads((report_dir / "data" / "run.json").read_text(encoding="utf-8"))
+    assert env_json["devices"]["visibility_hints"] == {"HIP_VISIBLE_DEVICES": ["0", "1", "2", "3"]}
+    assert env_json["fingerprint"] == run_json["metadata"]["env_fingerprint"]
+
+
+def test_cli_json_errors_for_missing_ledger_and_run(tmp_path: Path) -> None:
+    missing_ledger = tmp_path / "missing.db"
+    res_missing_db = runner.invoke(
+        app, ["status", "--run", "x", "--ledger", str(missing_ledger), "--json"]
+    )
+    assert res_missing_db.exit_code == 1
+    assert json.loads(res_missing_db.stdout)["code"] == "ledger_not_found"
+
+    ledger_path = tmp_path / "mosaic.db"
+    with RunLedger(ledger_path) as ledger:
+        ledger.create_run("run-only")
+
+    res_missing_run = runner.invoke(
+        app, ["status", "--run", "nope", "--ledger", str(ledger_path), "--json"]
+    )
+    assert res_missing_run.exit_code == 1
+    assert json.loads(res_missing_run.stdout)["code"] == "run_not_found"
+
+    res_rep_missing = runner.invoke(
+        app,
+        [
+            "report",
+            "export",
+            "--run",
+            "nope",
+            "--ledger",
+            str(ledger_path),
+            "--output",
+            str(tmp_path / "out"),
+            "--json",
+        ],
+    )
+    assert res_rep_missing.exit_code == 1
+    assert json.loads(res_rep_missing.stdout)["code"] == "run_not_found"

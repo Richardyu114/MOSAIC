@@ -73,20 +73,23 @@
         <span class="badge">阶段: {{ run.phase }}</span>
         <span class="badge">停止原因: {{ run.stop_reason.value if run.stop_reason else "未结束" }}</span>
         <span class="badge">结果: {{ run.outcome.value if run.outcome else "待定" }}</span>
+        <span class="badge">截止事件: #{{ last_event_seq }}</span>
       </p>
-      <p class="muted">导出时间：{{ exported_at }} · 生成自项目运行账本，可离线通过 <code>file://</code> 打开。</p>
+      <p class="muted">导出时间：{{ exported_at }} · 生成自项目运行账本快照，可离线通过 <code>file://</code> 打开。</p>
     </div>
 
-    {% if snapshot %}
     <div class="card">
-      <h2>容器运行环境</h2>
+      <h2>记录的运行环境</h2>
+      {% if snapshot %}
       <table>
         <tbody>
           <tr><th>运行模式</th><td><code>{{ snapshot.runtime }}</code></td></tr>
           <tr><th>环境指纹</th><td><code>{{ snapshot.fingerprint or "unknown" }}</code></td></tr>
-          <tr><th>Python</th><td>{{ snapshot.base.python_version }} (<code>{{ snapshot.base.python_executable }}</code>)</td></tr>
+          <tr><th>控制 Python</th><td>{{ snapshot.base.python_version }} (<code>{{ snapshot.base.python_executable }}</code>)</td></tr>
+          <tr><th>工作负载 Python</th><td>{{ snapshot.base.workload_python_version }} (<code>{{ snapshot.base.workload_python_executable }}</code>)</td></tr>
           <tr><th>ROCm 用户态</th><td>{{ snapshot.base.rocm_userspace.value }} {% if snapshot.base.rocm_version %}({{ snapshot.base.rocm_version }}){% endif %}</td></tr>
-          <tr><th>设备</th><td>visible: {{ snapshot.devices.visible if snapshot.devices.visible is not none else "未测" }}, smoke: {{ snapshot.devices.gpu_smoke }}</td></tr>
+          <tr><th>设备库存 / 可见性</th><td>inventory: {{ snapshot.devices.inventory_count if snapshot.devices.inventory_count is not none else "unknown" }}, visible: {{ snapshot.devices.visible if snapshot.devices.visible is not none else "unverified" }} (verified={{ snapshot.devices.visibility_verified }}), smoke: {{ snapshot.devices.gpu_smoke }}</td></tr>
+          <tr><th>可见性提示</th><td><code>{{ snapshot.devices.visibility_hints | tojson }}</code></td></tr>
           <tr><th>工作区</th><td><code>{{ snapshot.workspace.path }}</code> (writable: {{ snapshot.workspace.writable }})</td></tr>
           <tr><th>安全策略</th><td>host_mutation={{ snapshot.policy.host_mutation }}, container_management={{ snapshot.policy.container_management }}</td></tr>
         </tbody>
@@ -99,8 +102,10 @@
         {% endfor %}
       </ul>
       {% endif %}
+      {% else %}
+      <p class="muted">未记录完整环境快照（历史记录）。已知指纹：<code>{{ recorded_fingerprint }}</code>，其余环境字段：<code>unknown</code>。</p>
+      {% endif %}
     </div>
-    {% endif %}
 
     <div class="card">
       <h2>事件时间线（共 {{ events | length }} 条）</h2>

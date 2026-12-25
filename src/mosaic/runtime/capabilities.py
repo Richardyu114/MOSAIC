@@ -11,7 +11,10 @@ from mosaic.domain.states import CapabilityStatus
 
 class DeviceInfo(BaseModel):
     assigned: int | None = Field(default=None, ge=0)
+    inventory_count: int | None = Field(default=None, ge=0)
     visible: int | None = Field(default=None, ge=0)
+    visibility_verified: bool = False
+    visibility_hints: dict[str, list[str]] = Field(default_factory=dict)
     arch: list[str] = Field(default_factory=list)
     uuids: list[str] = Field(default_factory=list)
     gpu_smoke: Literal["pending", "passed", "failed", "skipped"] = "pending"
@@ -21,6 +24,8 @@ class BaseEnvInfo(BaseModel):
     os: str = "unknown"
     python_version: str = "unknown"
     python_executable: str = "unknown"
+    workload_python_version: str = "unknown"
+    workload_python_executable: str = "unknown"
     rocm_userspace: CapabilityStatus = CapabilityStatus.UNKNOWN
     rocm_version: str | None = None
     image_digest: str = "unknown"
@@ -42,6 +47,7 @@ class CapabilitiesInfo(BaseModel):
     rocm_profiler: CapabilityStatus = CapabilityStatus.UNKNOWN
     hardware_counters: CapabilityStatus = CapabilityStatus.UNKNOWN
     detached_worker: CapabilityStatus = CapabilityStatus.UNKNOWN
+    tools_present: dict[str, bool] = Field(default_factory=dict)
 
 
 class PolicyInfo(BaseModel):

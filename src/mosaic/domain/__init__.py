@@ -9,10 +9,12 @@ from mosaic.domain.candidates import (
     ExperimentPurpose,
     PromotionDecision,
     PromotionVerdict,
+    QualityResult,
     RollbackSpec,
     UsageRecord,
     VerificationResult,
     VerificationStatus,
+    validate_verification_against_contract,
 )
 from mosaic.domain.contract import (
     BudgetSpec,
@@ -46,6 +48,7 @@ __all__ = [
     "OptimizationContract",
     "PromotionDecision",
     "PromotionVerdict",
+    "QualityResult",
     "RollbackSpec",
     "RunOutcome",
     "RunState",
@@ -59,4 +62,5 @@ __all__ = [
     "WorkloadManifest",
     "WorkloadPoint",
     "can_transition",
+    "validate_verification_against_contract",
 ]
