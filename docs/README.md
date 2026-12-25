@@ -10,7 +10,8 @@ MOSAIC 处于设计评审阶段。先读[八卡 MI325X 上的一次任务](examp
 | --- | --- |
 | 一个内网模型地址够不够？谁决定能运行哪些操作？ | [系统架构与模块分工](implementation-design.zh-CN.md) |
 | 为什么下一步先做诊断？模型可以自主改到哪一层？ | [Director 的决策与自主范围](architecture/director.zh-CN.md) |
-| 用户不知道选哪个镜像，权重又放不进单卡，如何启动？ | [软件栈解析、探针与版本锁](optimization/stack-resolver.zh-CN.md) |
+| 只有一个分配好的 ROCm 容器，哪些事情可以自动完成？ | [容器内执行与权限边界](architecture/runtime-and-execution.zh-CN.md) |
+| 用户不知道选哪个框架版本，权重又放不进单卡，如何启动？ | [软件栈解析、探针与版本锁](optimization/stack-resolver.zh-CN.md) |
 | 用户只要求“尽量优化”，怎样控制预算，何时换方向？ | [目标、性能上限与停止策略](optimization/search-policy.zh-CN.md) |
 | 模型提出一个建议后，谁执行、谁测量、谁认定有效？ | [实验契约与晋级判定](optimization/experiment-contracts.zh-CN.md) |
 | 断线后如何继续？另一个项目抢同一组卡怎么办？ | [Worker、租约与运行账本](architecture/runner-ledger.zh-CN.md) |

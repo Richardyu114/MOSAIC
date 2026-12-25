@@ -6,14 +6,14 @@
 
 ## 最少输入
 
-用户已登录目标机器时默认在当前主机执行。首次使用可以先填内部模型服务地址、模型名和凭据环境变量名。已有配置直接复用。私有模型服务的密钥不会出现在命令参数、报告或记忆中。
+用户先进入[已分配的 ROCm 容器](../architecture/runtime-and-execution.zh-CN.md)，选定可写工作区。首次使用可以先填内部模型服务地址、模型名和凭据环境变量名。已有配置直接复用。私有模型服务的密钥不会出现在命令参数、报告或记忆中。
 
 ```bash
 mosaic provider add --name internal --base-url "$MODEL_BASE_URL" --model planner --api-key-env MODEL_API_KEY
-mosaic init
+mosaic init --workspace /workspace/mosaic
 mosaic doctor
 mosaic plan --config mosaic.yaml
-mosaic run --config mosaic.yaml --detach
+mosaic run --config mosaic.yaml
 ```
 
 `init` 支持一句话目标，已有配置可以通过 `run --intent` 补充。只在缺少会改变计划的信息时追问。下面是一次首次交互的草图。
@@ -23,25 +23,26 @@ mosaic run --config mosaic.yaml --detach
 希望完成的工作    在这台八卡机器用 SGLang 跑起来，尽量优化性能
 可用时间          4 小时
 
-已识别            8 × MI325X，Docker 可用，规划模型 internal
+已识别            当前容器获分配 8 × MI325X，ROCm 可用，规划模型 internal
 已有经验          命中一个同族配方，镜像已变化，需复测
 当前假设          缺少请求回放，使用合成流量，平衡吞吐和 P99
 预算              最多 32 GPU 小时，包含终验预留 4 GPU 小时
-允许              读取本地权重、启动临时容器、调整获准参数
-需要另行审批      主机改动、额外预算、框架或内核修改
+允许              只读权重，在 /workspace/mosaic 内安装批准的依赖、启动服务和调参
+固定边界          无宿主机操作，无 Docker 管理，不修改原 Python 环境
+需要另行审批      新增依赖来源、额外预算、框架或内核补丁
 交付限制          缺少质量参照时只输出探索报告
 
-确认计划并在后台启动？  [y/N]
+确认计划并在容器内启动？  [y/N]
 ```
 
-`doctor` 只读发现硬件、依赖、镜像和权限。`plan` 展示候选栈、命中与未命中的记忆、用户显式约束、系统推断值、测量矩阵、硬预算与缺项。模型解析的意图要通过类型与语义检查。确认时固化版本，执行前发现关键字段变化需重新计划。
+`doctor` 只读检查平台分配、可见设备、依赖、工作区、持久性与后台托管能力。`plan` 展示候选栈、命中与未命中的记忆、用户显式约束、系统推断值、测量矩阵、硬预算与缺项。模型解析的意图要通过类型与语义检查。确认时固化版本，执行前发现关键字段变化需重新计划。
 
 ## 终端与自动化
 
 | 拟议命令 | 含义 |
 | --- | --- |
 | `mosaic run` | 前台等待。Ctrl+C 请求安全暂停 |
-| `mosaic run --detach` | 交给独立 Worker，确认已托管后返回运行 ID |
+| `mosaic run --detach` | 容器内托管条件通过后返回运行 ID。容器停止后须从有效检查点恢复 |
 | `mosaic status`、`mosaic status --run run-01 --json` | 列出任务或查看一个快照，注明心跳和数据时间 |
 | `mosaic attach run-01` | 只读订阅阶段与进度，退出查看不停止任务 |
 | `mosaic run pause --run run-01`、`mosaic run resume --run run-01` | 请求检查点或从已验证的边界继续 |
@@ -91,16 +92,17 @@ report/
 
 ### 运行中的只读访问
 
-离线报告稳定后，拟增加 `mosaic report serve --run run-01 --no-open`。服务只读，默认监听 GPU 主机 `127.0.0.1:8765`，只暴露已选报告。按阶段原子更新快照，服务停止不影响 Worker。使用短期会话凭据，独立校验访问权限。脱机环境仍可直接复制报告目录。
+离线报告稳定后，拟增加 `mosaic report serve --run run-01 --no-open`。服务只读，默认监听容器内 `127.0.0.1:8765`，只暴露已选报告。按阶段原子更新快照，服务停止不影响 Worker。使用短期会话凭据，独立校验访问权限。脱机环境仍可直接复制报告目录。
 
-即使本地浏览器解析不了 GPU 主机名，只要本地 SSH 客户端有可达的主机别名、地址或跳板路径，便可用 [OpenSSH 本地转发](https://man.openbsd.org/ssh) 访问。已安装 OpenSSH 的 Windows PowerShell、Linux 和 macOS 均可使用下列单行形式。两种方式选一种。
+首选将离线报告导出到可取回的持久目录。需要实时查看时，优先使用平台或 IDE 已提供的容器端口转发。常规隔离网络下，[容器的回环地址](https://docs.docker.com/engine/network/)和宿主机回环地址属于不同网络范围，单独登录宿主机不能保证访问容器内的回环端口。
+
+只有当平台提供直接进入容器网络范围的 SSH 入口，或已将获准的报告端口转到 SSH 终点的回环地址时，才能按该终点的实际端口使用 [OpenSSH 本地转发](https://man.openbsd.org/ssh)。假设平台分配的别名为 `workspace-ssh`，其回环端口为 8765，在本地运行以下命令。
 
 ```bash
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:127.0.0.1:8765 user@mi325x-host
-ssh -N -o ExitOnForwardFailure=yes -J user@bastion -L 127.0.0.1:18765:127.0.0.1:8765 user@mi325x-host
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:127.0.0.1:8765 user@workspace-ssh
 ```
 
-本地浏览器打开 `http://127.0.0.1:18765`。本地端口冲突时只替换 18765。隧道不能代替主机访问权限。站点禁止转发或根本没有 SSH 路径时，使用团队允许的文件传输方式取回脱敏报告。
+本地浏览器打开 `http://127.0.0.1:18765`。无获准路径时使用离线报告。MOSAIC 不开启宿主服务、不自行发布端口。
 
 ### 交互式 Web UI
 

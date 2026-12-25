@@ -79,12 +79,12 @@ budget: {gpu_count: 8, gpu_hours: 6, wall_minutes: 45}
 rollback: {type: discard_workspace, restore_lock_ref: stack-01}
 ```
 
-每个动作必须有类型、适配器、参数范围、前置条件、预计成本和回滚方式。实验上限覆盖本轮启动、测试及复测的总和。八卡全部占用 45 分钟等于 6 GPU 小时。若只给 2 GPU 小时，最多可占用八卡 15 分钟。墙钟、GPU 小时与全局剩余额度中最先触达的限制生效。
+每个动作必须有类型、适配器、参数范围、前置条件、预计成本和回滚方式。宿主机操作、容器管理和切换镜像不在动作集合中。若比较其他镜像，须由平台另行提供容器，在新环境独立执行和记录。实验上限覆盖本轮启动、测试及复测的总和。八卡全部占用 45 分钟等于 6 GPU 小时。若只给 2 GPU 小时，最多可占用八卡 15 分钟。墙钟、GPU 小时与全局剩余额度中最先触达的限制生效。
 
 | 动作 | 至少需要的具体输入 | 缺失时 |
 | --- | --- | --- |
 | `modify_launch_config`、`modify_environment` | 字段白名单、旧值、新值、适配器版本 | 旧值漂移时重新规划 |
-| `switch_backend`、`switch_container` | 目标版本、兼容条件、预期实际加载路径 | 无法验证生效则标为未证实 |
+| `switch_backend` | 目标版本、兼容条件、预期实际加载路径 | 无法验证生效则标为未证实 |
 | `apply_patch` | 父提交、补丁摘要、允许路径、回归集、审批记录 | 不允许应用未批准的变更 |
 | `run_microbenchmark`、`collect_profile` | 探针版本、范围、运行点、采样预算 | 跳过或补探测。诊断任务不参与性能晋级 |
 | `invoke_specialist` | 工具与后端版本、数据和执行权限、子预算、输出格式 | 不兼容时回到原生动作 |
@@ -126,7 +126,7 @@ contract_ref: contract-01
 workload_ref: workload-01
 benchmark_ref: replay-01
 stack_refs: {reference: stack-01, candidate: stack-07}
-hardware_ref: host-01
+hardware_ref: allocation-01
 paired_repeats: 5
 noise_ref: noise-01
 raw_samples_ref: samples-07
