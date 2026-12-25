@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -12,12 +12,19 @@ from mosaic.domain.states import CapabilityStatus
 class DeviceInfo(BaseModel):
     assigned: int | None = Field(default=None, ge=0)
     inventory_count: int | None = Field(default=None, ge=0)
+    inventory_devices: list[dict[str, Any]] = Field(default_factory=list)
     visible: int | None = Field(default=None, ge=0)
     visibility_verified: bool = False
+    visibility_source: str | None = None
+    visibility_failure_reason: str | None = None
     visibility_hints: dict[str, list[str]] = Field(default_factory=dict)
+    runtime_devices: list[dict[str, Any]] = Field(default_factory=list)
+    verified_count: int | None = Field(default=None, ge=0)
+    runtime_backend: str = "unknown"
     arch: list[str] = Field(default_factory=list)
     uuids: list[str] = Field(default_factory=list)
-    gpu_smoke: Literal["pending", "passed", "failed", "skipped"] = "pending"
+    gpu_smoke: Literal["pending", "passed", "failed", "skipped", "unknown"] = "pending"
+    verification_details: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class BaseEnvInfo(BaseModel):

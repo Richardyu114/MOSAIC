@@ -16,6 +16,7 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from mosaic.domain.states import CapabilityStatus
 from mosaic.runtime.capabilities import (
@@ -61,9 +62,11 @@ def _default_command_runner(cmd: list[str]) -> CommandOutput:
             check=False,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
         )
         return CommandOutput(proc.returncode, proc.stdout, proc.stderr)
+    except subprocess.TimeoutExpired as exc:
+        return CommandOutput(124, "", f"Command '{cmd[0]}' timed out after {exc.timeout}s")
     except (OSError, subprocess.SubprocessError) as exc:
         return CommandOutput(127, "", str(exc))
 
@@ -153,21 +156,151 @@ def _parse_rocminfo_arch(stdout: str) -> list[str]:
     return sorted(archs)
 
 
-def _parse_amd_smi_uuids(stdout: str) -> list[str]:
-    uuids: list[str] = []
+def _parse_amd_smi_devices(stdout: str) -> list[dict[str, Any]]:
+    """Parse one inventory record per GPU block from `amd-smi static --asic` output."""
+    blocks: list[list[str]] = []
+    current: list[str] = []
     for line in stdout.splitlines():
         stripped = line.strip()
-        if "UUID" in stripped and ":" in stripped:
-            value = stripped.split(":", 1)[1].strip()
-            if value:
-                uuids.append(value)
-    return uuids
+        if stripped.startswith("GPU:") or (
+            stripped.startswith("GPU ") and len(stripped.split()) >= 2 and stripped.split()[1].rstrip(":").isdigit()
+        ):
+            if current:
+                blocks.append(current)
+            current = [stripped]
+        elif current:
+            current.append(stripped)
+    if current:
+        blocks.append(current)
+
+    devices: list[dict[str, Any]] = []
+    for idx, block in enumerate(blocks):
+        header = block[0]
+        raw_id = header.split(":", 1)[1].strip() if ":" in header else header.split()[1].strip()
+        mgmt_id: int | str = int(raw_id) if raw_id.isdigit() else raw_id
+        uuid_val: str | None = None
+        serial_val: str | None = None
+        arch_val: str | None = None
+        for entry in block[1:]:
+            if ":" not in entry:
+                continue
+            key, raw_val = entry.split(":", 1)
+            key_u = key.strip().upper()
+            val = raw_val.strip()
+            if not val or val.upper() in {"N/A", "NA", "NONE", "UNKNOWN"}:
+                continue
+            if key_u == "UUID" or (key_u.endswith("_UUID") and uuid_val is None):
+                uuid_val = val
+            elif key_u == "ASIC_SERIAL":
+                serial_val = val
+            elif key_u == "TARGET_GRAPHICS_VERSION":
+                arch_val = val
+        devices.append(
+            {
+                "management_id": mgmt_id if mgmt_id is not None else idx,
+                "uuid": uuid_val,
+                "asic_serial": serial_val,
+                "arch": arch_val,
+            }
+        )
+    return devices
+
+
+def evaluate_compute_precheck(
+    *,
+    visibility_verified: bool,
+    visible_count: int | None,
+    assigned_gpus: int | None,
+) -> tuple[bool, str, str | None]:
+    """Shared pre-dispatch guard for compute smoke probes across doctor, init, and env verify.
+
+    Returns `(allowed, fallback_status, reason)`.
+    """
+    if not visibility_verified or visible_count is None:
+        return (
+            False,
+            "unknown",
+            "Skipping GPU smoke verification because runtime device visibility is unverified.",
+        )
+    if assigned_gpus is not None and assigned_gpus == 0:
+        return (
+            False,
+            "skipped",
+            "Skipping GPU smoke verification: platform assigned 0 GPUs.",
+        )
+    if assigned_gpus is not None and assigned_gpus < visible_count:
+        return (
+            False,
+            "skipped",
+            f"Skipping GPU smoke verification: allocation mismatch "
+            f"(assigned={assigned_gpus} < runtime_visible={visible_count}) "
+            "and no mapping identifies which devices belong to this grant.",
+        )
+    return True, "pending", None
+
+
+def check_device_sufficiency(
+    snapshot: RuntimeSnapshot,
+    required_gpus: int,
+    *,
+    require_compute: bool = False,
+) -> tuple[bool, str]:
+    """Check whether confirmed runtime (and optionally compute-verified) devices satisfy `required_gpus`.
+
+    Never uses management inventory or unverified visibility masks to satisfy
+    a device requirement. When `require_compute=True` or when a compute smoke
+    test ran (`gpu_smoke` is `passed` or `failed`), compute readiness is enforced.
+    """
+    if required_gpus < 1:
+        raise ValueError("required_gpus must be >= 1")
+    d = snapshot.devices
+    must_verify_compute = require_compute or d.gpu_smoke in {"passed", "failed"}
+    if must_verify_compute:
+        if d.gpu_smoke != "passed" or d.verified_count is None:
+            return (
+                False,
+                f"Compute verification not passed for requirement {required_gpus} "
+                f"(gpu_smoke={d.gpu_smoke}, verified_count={d.verified_count}, "
+                f"assigned={d.assigned}, runtime_visible={d.visible}).",
+            )
+        effective_compute = d.verified_count
+        if d.assigned is not None:
+            effective_compute = min(effective_compute, d.assigned)
+        if effective_compute >= required_gpus:
+            return True, f"Sufficient compute-verified devices: {effective_compute} >= {required_gpus}."
+        return (
+            False,
+            f"Insufficient compute-verified devices: required {required_gpus}, "
+            f"verified {effective_compute} (assigned={d.assigned}, "
+            f"runtime_visible={d.visible}, gpu_smoke={d.gpu_smoke}).",
+        )
+
+    if d.visibility_verified and d.visible is not None:
+        effective = d.visible
+        if d.assigned is not None:
+            effective = min(effective, d.assigned)
+        if effective >= required_gpus:
+            return True, f"Sufficient devices: {effective} >= {required_gpus}."
+        return (
+            False,
+            f"Insufficient devices: required {required_gpus}, effective {effective} "
+            f"(assigned={d.assigned}, inventory={d.inventory_count}, "
+            f"runtime_visible={d.visible}).",
+        )
+    return (
+        False,
+        f"Unverified device visibility for requirement {required_gpus} "
+        f"(assigned={d.assigned}, inventory={d.inventory_count}, "
+        f"visibility_hints={d.visibility_hints}).",
+    )
 
 
 def discover_runtime(
     workspace_path: str | Path = ".",
     *,
     skip_gpu_probes: bool = False,
+    verify_gpu: bool = False,
+    assigned_gpus: int | None = None,
     workload_python: str | Path | None = None,
     command_runner: CommandRunner | None = None,
     which: Callable[[str], str | None] = _default_which,
@@ -222,6 +355,7 @@ def discover_runtime(
         )
 
     device_info = DeviceInfo(
+        assigned=assigned_gpus,
         visibility_hints=visibility_hints,
         visibility_verified=False,
         gpu_smoke="skipped" if skip_gpu_probes else "pending",
@@ -229,6 +363,8 @@ def discover_runtime(
 
     if skip_gpu_probes:
         warnings.append("GPU probes skipped (--no-gpu-probes); device state is unverified.")
+        if verify_gpu:
+            warnings.append("--verify-gpu ignored because --no-gpu-probes is set.")
     else:
         if which("rocminfo"):
             out = run_cmd(["rocminfo"])
@@ -239,12 +375,90 @@ def discover_runtime(
         if which("amd-smi"):
             out = run_cmd(["amd-smi", "static", "--asic"])
             if out.returncode == 0:
-                uuids = _parse_amd_smi_uuids(out.stdout)
-                if uuids:
-                    device_info.uuids = uuids
-                    device_info.inventory_count = len(uuids)
+                inv_devices = _parse_amd_smi_devices(out.stdout)
+                if inv_devices:
+                    device_info.inventory_devices = inv_devices
+                    device_info.inventory_count = len(inv_devices)
+                    device_info.uuids = [
+                        str(dev["uuid"]) for dev in inv_devices if dev.get("uuid")
+                    ]
+                    if not device_info.arch:
+                        archs = sorted(
+                            {str(dev["arch"]) for dev in inv_devices if dev.get("arch")}
+                        )
+                        if archs:
+                            device_info.arch = archs
             else:
                 warnings.append(f"amd-smi exited with code {out.returncode}")
+
+        # Verify actual runtime GPU visibility inside the selected workload interpreter.
+        from mosaic.probes import ProbeCommandOutput
+        from mosaic.probes.gpu_smoke import run_gpu_smoke_probe
+        from mosaic.probes.gpu_visibility import run_gpu_visibility_probe
+
+        def _probe_adapter(cmd: list[str]) -> ProbeCommandOutput:
+            res = run_cmd(cmd)
+            return ProbeCommandOutput(res.returncode, res.stdout, res.stderr)
+
+        vis = run_gpu_visibility_probe(wl_exe, runner=_probe_adapter)
+        warnings.extend(vis.warnings)
+        if vis.status == "ok":
+            count = vis.observed.get("visible_count")
+            if isinstance(count, int):
+                device_info.visible = count
+                device_info.visibility_verified = True
+                device_info.visibility_source = f"probe:{vis.probe_id}@{wl_exe}"
+            raw_devs = vis.observed.get("devices", [])
+            if isinstance(raw_devs, list):
+                device_info.runtime_devices = [d for d in raw_devs if isinstance(d, dict)]
+            backend = vis.observed.get("backend")
+            if isinstance(backend, str) and backend:
+                device_info.runtime_backend = backend
+            if not device_info.arch:
+                archs = sorted(
+                    {
+                        str(d["arch"])
+                        for d in device_info.runtime_devices
+                        if d.get("arch")
+                    }
+                )
+                if archs:
+                    device_info.arch = archs
+        elif vis.status == "failed" and vis.error:
+            device_info.visibility_failure_reason = vis.error
+            warnings.append(f"Runtime GPU visibility probe failed: {vis.error}")
+        elif vis.status == "unavailable":
+            device_info.visibility_failure_reason = "probe_unavailable"
+
+        if verify_gpu:
+            allowed, fallback_status, skip_reason = evaluate_compute_precheck(
+                visibility_verified=device_info.visibility_verified,
+                visible_count=device_info.visible,
+                assigned_gpus=assigned_gpus,
+            )
+            if not allowed:
+                device_info.gpu_smoke = fallback_status  # type: ignore[assignment]
+                if skip_reason:
+                    warnings.append(skip_reason)
+            else:
+                smoke = run_gpu_smoke_probe(wl_exe, runner=_probe_adapter)
+                warnings.extend(smoke.warnings)
+                if smoke.status == "ok":
+                    device_info.gpu_smoke = "passed"
+                    vc = smoke.observed.get("verified_count")
+                    if isinstance(vc, int):
+                        device_info.verified_count = vc
+                    device_info.verification_details = list(smoke.observed.get("results", []))
+                elif smoke.status == "unavailable":
+                    device_info.gpu_smoke = "unknown"
+                else:
+                    device_info.gpu_smoke = "failed"
+                    vc = smoke.observed.get("verified_count")
+                    if isinstance(vc, int):
+                        device_info.verified_count = vc
+                    device_info.verification_details = list(smoke.observed.get("results", []))
+                    if smoke.error:
+                        warnings.append(f"GPU smoke verification failed: {smoke.error}")
 
     if (
         device_info.inventory_count is not None
