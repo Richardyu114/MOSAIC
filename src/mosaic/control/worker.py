@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from mosaic.domain.states import RunOutcome, RunState, StopReason
 from mosaic.ledger.db import (
+    PendingControlRequestError,
     RunLedger,
     RunRecord,
     StaleStateError,
@@ -132,6 +133,11 @@ class ForegroundWorker:
             )
 
         pre_run = self._ledger.get_run(run_id)
+        if self._ledger.has_active_executor(run_id) and not confirm_prior_owner_gone:
+            raise LeaseOwnershipError(
+                f"Cannot recover run '{run_id}': an active executor currently owns it "
+                "(confirm prior owner is gone before takeover)."
+            )
         if self._lease_store is not None and project_id is not None:
             active_leases = self._lease_store.list_active_leases_for_run(project_id, run_id)
             if active_leases and not confirm_prior_owner_gone:
@@ -151,22 +157,32 @@ class ForegroundWorker:
             expected_generation=expected_generation,
             target_state=RunState.RECOVERING,
             phase="recovering",
+            allow_active_executor=confirm_prior_owner_gone,
         )
         reconciled = 0
+        attempt_gpu_secs: dict[str, float] = {}
         if self._lease_store is not None and project_id is not None:
             reconciled = self.reconcile_released_leases(
                 run_id, project_id=project_id, allocation_id=None
             )
+            for lease in self._lease_store.list_terminal_leases_for_run(project_id, run_id):
+                attempt_gpu_secs[lease.attempt_id] = (
+                    attempt_gpu_secs.get(lease.attempt_id, 0.0) + lease.gpu_seconds
+                )
 
-        # Finalize abandoned attempts from prior generations once takeover is confirmed.
+        # Finalize abandoned attempts from prior generations preserving committed GPU charges.
         self._ledger.interrupt_running_attempts(
             run_id,
             worker_generation=claimed.generation,
             reason="interrupted_before_recovery",
+            attempt_gpu_seconds=attempt_gpu_secs,
         )
 
-        # Preserve outstanding approval rather than bypassing it into RUNNING.
-        if pre_run.state == RunState.AWAIT_APPROVAL:
+        # Preserve outstanding approval across single AND interrupted repeated recoveries.
+        effective_pre_state = (
+            self._ledger.get_pre_recovery_state(run_id) or pre_run.state
+        )
+        if effective_pre_state == RunState.AWAIT_APPROVAL:
             target = RunState.AWAIT_APPROVAL
             phase = "await_approval"
         else:
@@ -186,17 +202,18 @@ class ForegroundWorker:
     def _consume_pending_control_requests(
         self,
         run_id: str,
-    ) -> tuple[str | None, list[str]]:
+    ) -> tuple[str | None, list[str], list[str]]:
+        """Return `(action, applied_ids, superseded_ids)` for pending control requests."""
         pending = self._ledger.list_pending_control_requests(run_id)
         if not pending:
-            return None, []
+            return None, [], []
         stop_ids = [r["request_id"] for r in pending if r["action"] == "stop"]
-        if stop_ids:
-            return "stop", stop_ids
         pause_ids = [r["request_id"] for r in pending if r["action"] == "pause"]
+        if stop_ids:
+            return "stop", stop_ids, pause_ids
         if pause_ids:
-            return "pause", pause_ids
-        return None, []
+            return "pause", pause_ids, []
+        return None, [], []
 
     def _mark_requests_completed(
         self,
@@ -305,12 +322,30 @@ class ForegroundWorker:
         executor_id = f"exec-{uuid.uuid4().hex[:12]}"
         self._ledger.acquire_executor(run_id, executor_id=executor_id, expected_generation=gen)
         try:
+            # Fail closed with RISK_STOP if any unresolved quarantined lease exists for this run
+            # (e.g., if a previous RISK_STOP write failed due to a DB error/trigger).
+            if self._lease_store is not None:
+                prior_q = [
+                    l for l in self._lease_store.list_terminal_leases_for_run(project_id, run_id)
+                    if l.state == LeaseState.QUARANTINED
+                ]
+                if prior_q:
+                    run = self._ledger.transition_run(
+                        run_id,
+                        RunState.STOPPED,
+                        phase="quarantined",
+                        stop_reason=StopReason.RISK_STOP,
+                        outcome=RunOutcome.STOPPED,
+                        expected_generation=gen,
+                    )
+                    return self._build_outcome(run)
+
             sealed = self._ledger.get_sealed_step_ids(run_id)
             for step in steps:
                 if step.step_id in sealed:
                     continue
 
-                db_action, db_req_ids = self._consume_pending_control_requests(run_id)
+                db_action, db_req_ids, db_superseded_ids = self._consume_pending_control_requests(run_id)
                 if db_action == "stop" or (stop_event is not None and stop_event.is_set()):
                     run = self._ledger.transition_run(
                         run_id,
@@ -321,6 +356,9 @@ class ForegroundWorker:
                         expected_generation=gen,
                     )
                     self._mark_requests_completed(db_req_ids, generation=gen, outcome="stopped")
+                    self._mark_requests_completed(
+                        db_superseded_ids, generation=gen, outcome="superseded_by_stop"
+                    )
                     return self._build_outcome(run)
 
                 if cancel_event is not None and cancel_event.is_set():
@@ -366,7 +404,7 @@ class ForegroundWorker:
                     continue
 
                 # Recheck durable control requests synchronously AFTER reservation, BEFORE spawn.
-                db_action, db_req_ids = self._consume_pending_control_requests(run_id)
+                db_action, db_req_ids, db_superseded_ids = self._consume_pending_control_requests(run_id)
                 if db_action in {"stop", "pause"}:
                     att_status = "stopped" if db_action == "stop" else "paused"
                     self._ledger.finish_attempt(
@@ -386,6 +424,9 @@ class ForegroundWorker:
                             expected_generation=gen,
                         )
                         self._mark_requests_completed(db_req_ids, generation=gen, outcome="stopped")
+                        self._mark_requests_completed(
+                            db_superseded_ids, generation=gen, outcome="superseded_by_stop"
+                        )
                     else:
                         run = self._ledger.transition_run(
                             run_id,
@@ -611,35 +652,43 @@ class ForegroundWorker:
                 )
                 sealed.add(step.step_id)
 
-            # Arbitrate any pending control requests before finalization.
-            db_action, db_req_ids = self._consume_pending_control_requests(run_id)
-            if db_action == "stop":
-                run = self._ledger.transition_run(
-                    run_id,
-                    RunState.STOPPED,
-                    phase="stopped",
-                    stop_reason=StopReason.CANCELLED,
-                    outcome=RunOutcome.STOPPED,
-                    expected_generation=gen,
-                )
-                self._mark_requests_completed(db_req_ids, generation=gen, outcome="stopped")
-                return self._build_outcome(run)
-            if db_action == "pause":
-                run = self._ledger.transition_run(
-                    run_id, RunState.PAUSING, phase="finalizing", expected_generation=gen
-                )
-                run = self._ledger.transition_run(
-                    run_id, RunState.PAUSED, phase="finalizing", expected_generation=gen
-                )
-                self._mark_requests_completed(db_req_ids, generation=gen, outcome="paused")
-                return self._build_outcome(run)
+            # Arbitrate any pending control requests atomically with finalization.
+            while True:
+                db_action, db_req_ids, db_superseded_ids = self._consume_pending_control_requests(run_id)
+                if db_action == "stop":
+                    run = self._ledger.transition_run(
+                        run_id,
+                        RunState.STOPPED,
+                        phase="stopped",
+                        stop_reason=StopReason.CANCELLED,
+                        outcome=RunOutcome.STOPPED,
+                        expected_generation=gen,
+                    )
+                    self._mark_requests_completed(db_req_ids, generation=gen, outcome="stopped")
+                    self._mark_requests_completed(
+                        db_superseded_ids, generation=gen, outcome="superseded_by_stop"
+                    )
+                    return self._build_outcome(run)
+                if db_action == "pause":
+                    run = self._ledger.transition_run(
+                        run_id, RunState.PAUSING, phase="finalizing", expected_generation=gen
+                    )
+                    run = self._ledger.transition_run(
+                        run_id, RunState.PAUSED, phase="finalizing", expected_generation=gen
+                    )
+                    self._mark_requests_completed(db_req_ids, generation=gen, outcome="paused")
+                    return self._build_outcome(run)
+                try:
+                    run = self._ledger.transition_run(
+                        run_id,
+                        RunState.FINALIZING,
+                        phase="finalizing",
+                        expected_generation=gen,
+                    )
+                    break
+                except PendingControlRequestError:
+                    continue
 
-            run = self._ledger.transition_run(
-                run_id,
-                RunState.FINALIZING,
-                phase="finalizing",
-                expected_generation=gen,
-            )
             run = self._ledger.transition_run(
                 run_id,
                 RunState.SUCCEEDED,

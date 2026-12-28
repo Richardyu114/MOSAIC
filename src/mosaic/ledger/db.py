@@ -30,6 +30,10 @@ class StepAlreadyCompleteError(RuntimeError):
     """Raised when a step already has a sealed checkpoint."""
 
 
+class PendingControlRequestError(StaleStateError):
+    """Raised when finalizing is blocked by a pending control request."""
+
+
 class ControlRequestConflictError(ValueError):
     """Raised when a request_id is reused for a different run_id or action."""
 
@@ -196,6 +200,8 @@ class RunLedger:
             self._conn.execute("ALTER TABLE runs ADD COLUMN runtime_snapshot_json TEXT")
         if "owner_id" not in cols:
             self._conn.execute("ALTER TABLE runs ADD COLUMN owner_id TEXT")
+        if "pre_recovery_state" not in cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN pre_recovery_state TEXT")
         cr_cols = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(control_requests)").fetchall()
@@ -376,6 +382,20 @@ class RunLedger:
                         f"Cannot transition {run_id} to {target.value}: "
                         f"attempt '{open_att['attempt_id']}' is still running."
                     )
+                pending_ctrl = self._conn.execute(
+                    """
+                    SELECT request_id, action FROM control_requests
+                    WHERE run_id = ? AND status = 'accepted'
+                      AND action IN ('stop', 'pause')
+                    LIMIT 1
+                    """,
+                    (run_id,),
+                ).fetchone()
+                if pending_ctrl is not None:
+                    raise PendingControlRequestError(
+                        f"Cannot transition {run_id} to {target.value}: pending "
+                        f"'{pending_ctrl['action']}' request '{pending_ctrl['request_id']}'."
+                    )
 
             new_phase = phase if phase is not None else row["phase"]
             new_gen = (
@@ -385,11 +405,13 @@ class RunLedger:
                 and target in {RunState.RUNNING, RunState.FINALIZING, RunState.AWAIT_APPROVAL}
                 else current_gen
             )
+            clear_pre_rec = current == RunState.RECOVERING and target != RunState.RECOVERING
             cursor = self._conn.execute(
                 """
                 UPDATE runs
                 SET state = ?, phase = ?, state_version = state_version + 1,
-                    generation = ?, stop_reason = ?, outcome = ?, updated_at = ?
+                    generation = ?, stop_reason = ?, outcome = ?, updated_at = ?,
+                    pre_recovery_state = CASE WHEN ? THEN NULL ELSE pre_recovery_state END
                 WHERE run_id = ? AND state = ? AND state_version = ? AND generation = ?
                 """,
                 (
@@ -399,6 +421,7 @@ class RunLedger:
                     stop_reason.value if stop_reason else None,
                     outcome.value if outcome else None,
                     now,
+                    1 if clear_pre_rec else 0,
                     run_id,
                     current.value,
                     current_version,
@@ -476,6 +499,20 @@ class RunLedger:
                 f"Stale generation for {run_id}: expected {expected_generation}, got {current_gen}"
             )
 
+    def get_pre_recovery_state(self, run_id: str) -> RunState | None:
+        row = self._conn.execute(
+            "SELECT pre_recovery_state FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if row is None or not row["pre_recovery_state"]:
+            return None
+        return RunState(str(row["pre_recovery_state"]))
+
+    def has_active_executor(self, run_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT owner_id FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return row is not None and row["owner_id"] is not None
+
     def claim_generation(
         self,
         run_id: str,
@@ -484,17 +521,19 @@ class RunLedger:
         expected_state: RunState | None = None,
         target_state: RunState = RunState.RECOVERING,
         phase: str | None = None,
+        allow_active_executor: bool = False,
     ) -> RunRecord:
         """Atomically claim a new worker generation using CAS.
 
-        If two recoverers race, exactly one succeeds and receives the incremented
-        generation; the loser raises `StaleStateError`.
+        Checks `owner_id` inside the transaction (rejecting takeover of a live
+        executor unless `allow_active_executor=True`) and preserves the first
+        `pre_recovery_state` across repeated recovery claims.
         """
         now = _utc_now_iso()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._conn.execute(
-                "SELECT state, phase, state_version, generation FROM runs WHERE run_id = ?",
+                "SELECT state, phase, state_version, generation, owner_id, pre_recovery_state FROM runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
             if row is None:
@@ -510,16 +549,26 @@ class RunLedger:
                 raise StaleStateError(
                     f"Stale state for {run_id}: expected {expected_state.value}, got {current.value}"
                 )
+            if row["owner_id"] is not None and not allow_active_executor:
+                raise StaleStateError(
+                    f"Cannot claim generation for {run_id}: active executor '{row['owner_id']}' owns it."
+                )
             if current != target_state and not can_transition(current, target_state):
                 raise ValueError(f"Invalid transition: {current.value} -> {target_state.value}")
 
+            pre_rec = (
+                row["pre_recovery_state"]
+                if current == RunState.RECOVERING and row["pre_recovery_state"]
+                else (current.value if target_state == RunState.RECOVERING else row["pre_recovery_state"])
+            )
             new_gen = current_gen + 1
             new_ver = current_ver + 1
             new_phase = phase if phase is not None else row["phase"]
             cur = self._conn.execute(
                 """
                 UPDATE runs
-                SET state = ?, phase = ?, state_version = ?, generation = ?, updated_at = ?
+                SET state = ?, phase = ?, state_version = ?, generation = ?,
+                    owner_id = NULL, pre_recovery_state = ?, updated_at = ?
                 WHERE run_id = ? AND state = ? AND state_version = ? AND generation = ?
                 """,
                 (
@@ -527,6 +576,7 @@ class RunLedger:
                     new_phase,
                     new_ver,
                     new_gen,
+                    pre_rec,
                     now,
                     run_id,
                     current.value,
@@ -536,9 +586,6 @@ class RunLedger:
             )
             if cur.rowcount != 1:
                 raise StaleStateError(f"Concurrent claim detected for {run_id}")
-            self._conn.execute(
-                "UPDATE runs SET owner_id = NULL WHERE run_id = ?", (run_id,)
-            )
             self._conn.execute(
                 """
                 INSERT INTO events (run_id, event_type, timestamp, payload_json)
@@ -846,21 +893,33 @@ class RunLedger:
         *,
         worker_generation: int,
         reason: str = "interrupted_before_recovery",
+        attempt_gpu_seconds: dict[str, float] | None = None,
     ) -> int:
         """Mark abandoned `running` attempts from prior generations as `interrupted`."""
         now = _utc_now_iso()
+        charges = attempt_gpu_seconds or {}
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             self._assert_generation(run_id, worker_generation)
-            cur = self._conn.execute(
+            rows = self._conn.execute(
                 """
-                UPDATE attempts
-                SET status = 'interrupted', exit_reason = ?, ended_at = ?
+                SELECT attempt_id, gpu_seconds FROM attempts
                 WHERE run_id = ? AND status = 'running' AND worker_generation < ?
                 """,
-                (reason, now, run_id, worker_generation),
-            )
-            count = int(cur.rowcount)
+                (run_id, worker_generation),
+            ).fetchall()
+            for r in rows:
+                att_id = str(r["attempt_id"])
+                new_gpu = max(float(r["gpu_seconds"]), float(charges.get(att_id, 0.0)))
+                self._conn.execute(
+                    """
+                    UPDATE attempts
+                    SET status = 'interrupted', exit_reason = ?, gpu_seconds = ?, ended_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (reason, new_gpu, now, att_id),
+                )
+            count = len(rows)
             if count > 0:
                 self._conn.execute(
                     """
