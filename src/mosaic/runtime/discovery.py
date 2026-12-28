@@ -11,7 +11,6 @@ import json
 import os
 import platform
 import shutil
-import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -19,6 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from mosaic.domain.states import CapabilityStatus
+from mosaic.runner import (
+    ExecutionRequest,
+    ExecutionStatus,
+    LocalProcessRunner,
+    ResourceLimits,
+)
 from mosaic.runtime.capabilities import (
     BaseEnvInfo,
     CapabilitiesInfo,
@@ -56,19 +61,24 @@ CommandRunner = Callable[[list[str]], CommandOutput]
 
 
 def _default_command_runner(cmd: list[str]) -> CommandOutput:
-    try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        return CommandOutput(proc.returncode, proc.stdout, proc.stderr)
-    except subprocess.TimeoutExpired as exc:
-        return CommandOutput(124, "", f"Command '{cmd[0]}' timed out after {exc.timeout}s")
-    except (OSError, subprocess.SubprocessError) as exc:
-        return CommandOutput(127, "", str(exc))
+    runner = LocalProcessRunner()
+    req = ExecutionRequest(
+        execution_id="discovery",
+        executable=cmd[0],
+        arguments=cmd[1:],
+        capture_stdout_for_parsing=True,
+        resources=ResourceLimits(timeout_seconds=60.0),
+    )
+    res = runner.run(req)
+    if res.status == ExecutionStatus.TIMED_OUT:
+        return CommandOutput(124, "", res.error or f"Command '{cmd[0]}' timed out after 60s")
+    if res.status == ExecutionStatus.LAUNCH_FAILED:
+        return CommandOutput(127, "", res.error or "launch failed")
+    return CommandOutput(
+        res.returncode if res.returncode is not None else 1,
+        res.stdout_raw or "",
+        res.stderr_tail,
+    )
 
 
 def _default_which(name: str) -> str | None:

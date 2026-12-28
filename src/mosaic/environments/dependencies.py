@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import os
-import re
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 from mosaic.environments.base import DependencyInstallResult, EnvironmentRecord
 from mosaic.environments.inventory import collect_package_inventory_result
@@ -15,44 +12,36 @@ from mosaic.environments.lockfile import write_lockfile
 from mosaic.environments.python import verify_managed_ownership
 from mosaic.probes import ProbeCommandOutput, ProbeRunner
 from mosaic.probes.python_info import run_python_info_probe
-
-_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
-
-
-def sanitize_url(url: str) -> str:
-    """Strip userinfo, query string, and fragment from a URL before recording/export."""
-    parts = urlsplit(url)
-    if not parts.scheme or not parts.netloc:
-        return url
-    host = parts.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = f"{host}:{parts.port}" if parts.port is not None else host
-    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
-
-
-def sanitize_text(text: str) -> str:
-    """Redact credentials and query strings inside any URL embedded in `text`."""
-    return _URL_RE.sub(lambda m: sanitize_url(m.group(0)), text)
-
-
-def _sanitize_tail(text: str, limit: int = 2000) -> str:
-    """Sanitize the full diagnostic stream before truncating to the last `limit` chars."""
-    return sanitize_text(text)[-limit:]
+from mosaic.runner import (
+    ExecutionRequest,
+    ExecutionStatus,
+    LocalProcessRunner,
+    ResourceLimits,
+    sanitize_tail,
+    sanitize_text,
+    sanitize_url,
+)
 
 
 def _default_install_runner(cmd: list[str]) -> ProbeCommandOutput:
-    try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-        return ProbeCommandOutput(proc.returncode, proc.stdout, proc.stderr)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return ProbeCommandOutput(127, "", str(exc))
+    runner = LocalProcessRunner()
+    req = ExecutionRequest(
+        execution_id="pip-install",
+        executable=cmd[0],
+        arguments=cmd[1:],
+        capture_stdout_for_parsing=False,
+        resources=ResourceLimits(timeout_seconds=600.0),
+    )
+    res = runner.run(req)
+    if res.status == ExecutionStatus.TIMED_OUT:
+        return ProbeCommandOutput(124, res.stdout_tail, res.error or res.stderr_tail)
+    if res.status == ExecutionStatus.LAUNCH_FAILED:
+        return ProbeCommandOutput(127, "", res.error or "launch failed")
+    return ProbeCommandOutput(
+        res.returncode if res.returncode is not None else 1,
+        res.stdout_tail,
+        res.stderr_tail,
+    )
 
 
 def install_dependencies(
@@ -154,8 +143,8 @@ def install_dependencies(
             error=sanitize_text(
                 (out.stderr or out.stdout or f"pip exited with code {out.returncode}").strip()
             ),
-            stdout_tail=_sanitize_tail(out.stdout),
-            stderr_tail=_sanitize_tail(out.stderr),
+            stdout_tail=sanitize_tail(out.stdout),
+            stderr_tail=sanitize_tail(out.stderr),
         )
 
     inv_ok, new_packages, inv_warnings = collect_package_inventory_result(
@@ -172,8 +161,8 @@ def install_dependencies(
                 "Packages installed but refreshing lockfile inventory failed: "
                 + ("; ".join(inv_warnings) or "probe failed")
             ),
-            stdout_tail=_sanitize_tail(out.stdout),
-            stderr_tail=_sanitize_tail(out.stderr),
+            stdout_tail=sanitize_tail(out.stdout),
+            stderr_tail=sanitize_tail(out.stderr),
         )
 
     provenance_entry = {
@@ -198,7 +187,7 @@ def install_dependencies(
         requested_packages=safe_packages,
         command=safe_cmd,
         returncode=0,
-        stdout_tail=_sanitize_tail(out.stdout),
-        stderr_tail=_sanitize_tail(out.stderr),
+        stdout_tail=sanitize_tail(out.stdout),
+        stderr_tail=sanitize_tail(out.stderr),
         updated_lock_digest=updated_digest,
     )
