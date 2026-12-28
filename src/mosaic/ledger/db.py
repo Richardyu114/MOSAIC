@@ -1225,6 +1225,17 @@ class RunLedger:
                     "expected_state": expected_state.value,
                     "actual_state": actual_state,
                 }
+            elif action in {"stop", "pause"} and (
+                RunState(actual_state) in {RunState.STOPPED, RunState.SUCCEEDED, RunState.FAILED}
+                or (action == "pause" and actual_state == RunState.FINALIZING.value)
+            ):
+                # FINALIZING permits STOPPED but cannot transition to PAUSING.
+                result = {
+                    "request_id": request_id,
+                    "status": "stale",
+                    "action": action,
+                    "actual_state": actual_state,
+                }
             else:
                 result = {
                     "request_id": request_id,

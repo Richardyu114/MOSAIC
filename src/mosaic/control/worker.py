@@ -446,8 +446,15 @@ class ForegroundWorker:
                 step_cancel = threading.Event()
                 stop_watcher = threading.Event()
                 watched_action: list[str] = []
-                watched_req_ids: list[str] = []
                 db_path = self._ledger.db_path
+
+                def check_before_launch() -> None:
+                    # An accepted request may have arrived during lease setup.
+                    action, _, _ = self._consume_pending_control_requests(run_id)
+                    if action or any(e is not None and e.is_set() for e in (
+                        stop_event, cancel_event, pause_event
+                    )):
+                        step_cancel.set()
 
                 def _watch_signals() -> None:
                     poll_ledger: RunLedger | None = None
@@ -477,12 +484,10 @@ class ForegroundWorker:
                                 pause_ids = [r["request_id"] for r in pending if r["action"] == "pause"]
                                 if stop_ids:
                                     watched_action.append("stop")
-                                    watched_req_ids.extend(stop_ids)
                                     step_cancel.set()
                                     break
                                 if pause_ids:
                                     watched_action.append("pause")
-                                    watched_req_ids.extend(pause_ids)
                                     step_cancel.set()
                                     break
                     finally:
@@ -508,9 +513,11 @@ class ForegroundWorker:
                             devices=step.devices,
                             ttl_seconds=ttl_seconds,
                             cancel_event=step_cancel,
+                            before_launch=check_before_launch,
                         )
                         gpu_seconds = lease.gpu_seconds
                     else:
+                        check_before_launch()
                         res = self._runner.run(step.request, cancel_event=step_cancel)
                 except BaseException as exc:
                     stop_watcher.set()
@@ -572,11 +579,13 @@ class ForegroundWorker:
                     return self._build_outcome(run)
 
                 if res.status == ExecutionStatus.CANCELLED:
-                    act = watched_action[0] if watched_action else (
-                        "stop" if (stop_event is not None and stop_event.is_set())
-                        else "pause" if (pause_event is not None and pause_event.is_set())
-                        else "cancel"
-                    )
+                    # Read again after cleanup so a later stop takes priority.
+                    action, applied, superseded = self._consume_pending_control_requests(run_id)
+                    act = action or (watched_action[0] if watched_action else "cancel")
+                    if any(e is not None and e.is_set() for e in (stop_event, cancel_event)):
+                        act = "stop"
+                    elif action is None and pause_event is not None and pause_event.is_set():
+                        act = "pause"
                     if act in {"stop", "cancel"}:
                         self._ledger.finish_attempt(
                             run_id,
@@ -595,7 +604,12 @@ class ForegroundWorker:
                             expected_generation=gen,
                         )
                         self._mark_requests_completed(
-                            watched_req_ids, generation=gen, outcome="stopped"
+                            applied if action == "stop" else [], generation=gen, outcome="stopped"
+                        )
+                        self._mark_requests_completed(
+                            superseded if action == "stop" else applied,
+                            generation=gen,
+                            outcome="superseded_by_stop",
                         )
                         return self._build_outcome(run)
                     if act == "pause":
@@ -620,7 +634,7 @@ class ForegroundWorker:
                             expected_generation=gen,
                         )
                         self._mark_requests_completed(
-                            watched_req_ids, generation=gen, outcome="paused"
+                            applied, generation=gen, outcome="paused"
                         )
                         return self._build_outcome(run)
 
@@ -679,23 +693,17 @@ class ForegroundWorker:
                     self._mark_requests_completed(db_req_ids, generation=gen, outcome="paused")
                     return self._build_outcome(run)
                 try:
+                    if run.state != RunState.FINALIZING:
+                        run = self._ledger.transition_run(
+                            run_id, RunState.FINALIZING, phase="finalizing", expected_generation=gen
+                        )
                     run = self._ledger.transition_run(
-                        run_id,
-                        RunState.FINALIZING,
-                        phase="finalizing",
-                        expected_generation=gen,
+                        run_id, RunState.SUCCEEDED, phase="done",
+                        outcome=RunOutcome.BASELINE_ONLY, expected_generation=gen,
                     )
                     break
                 except PendingControlRequestError:
                     continue
-
-            run = self._ledger.transition_run(
-                run_id,
-                RunState.SUCCEEDED,
-                phase="done",
-                outcome=RunOutcome.BASELINE_ONLY,
-                expected_generation=gen,
-            )
             return self._build_outcome(run)
         finally:
             self._ledger.release_executor(

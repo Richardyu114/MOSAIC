@@ -134,3 +134,79 @@ def test_interrupted_attempt_cost(ctx):
     worker.recover_run("r", expected_generation=1, project_id="p", confirm_prior_owner_gone=True)
     assert db.total_gpu_seconds("r") == 3
     assert db.list_attempts("r")[0]["gpu_seconds"] == 3
+
+
+@pytest.mark.parametrize("action", ["stop", "pause"])
+def test_control_after_finalizing_commit(ctx, monkeypatch, action):
+    db, _, _, worker = ctx
+    transition = db.transition_run
+    receipts = []
+
+    def interleave(run_id, target, **kw):
+        result = transition(run_id, target, **kw)
+        if target == RunState.FINALIZING:
+            with RunLedger(db.db_path) as ctrl:
+                receipts.append(ctrl.submit_control_request(
+                    "late", run_id, action, expected_state=RunState.FINALIZING
+                ))
+        return result
+
+    monkeypatch.setattr(db, "transition_run", interleave)
+    result = worker.run_steps("r", [], allocation_id="a", project_id="p")
+    assert not db.list_pending_control_requests("r")
+    if receipts and receipts[0]["status"] == "accepted" and action == "stop":
+        assert result.run.state == RunState.STOPPED
+
+
+def test_superseded_pause_during_execution(ctx, monkeypatch):
+    from mosaic.runner import ExecutionResult, ExecutionStatus
+
+    db, _, runner, worker = ctx
+
+    def executing(request, *, cancel_event):
+        # Publish the two requests before the watcher's next successful poll.
+        with RunLedger(db.db_path) as ctrl:
+            ctrl.submit_control_request("p", "r", "pause")
+            ctrl.submit_control_request("s", "r", "stop")
+        assert cancel_event.wait(2)
+        return ExecutionResult(execution_id=request.execution_id, status=ExecutionStatus.CANCELLED)
+
+    monkeypatch.setattr(runner, "run", executing)
+    spec = StepSpec(step_id="x", request=ExecutionRequest(execution_id="x", executable=sys.executable))
+    result = worker.run_steps("r", [spec], allocation_id="a", project_id="p")
+    assert result.run.state == RunState.STOPPED
+    assert not db.list_pending_control_requests("r")
+    assert db.submit_control_request("p", "r", "pause")["outcome"] == "superseded_by_stop"
+
+
+def test_stop_after_gpu_grant_before_spawn(ctx, monkeypatch):
+    db, store, runner, worker = ctx
+    run_child = runner.run
+    pids = []
+
+    def observed(*args, **kw):
+        result = run_child(*args, **kw)
+        if result.pid is not None:
+            pids.append(result.pid)
+        return result
+
+    monkeypatch.setattr(runner, "run", observed)
+    record = db.record_lease_event
+
+    def interleave(**kw):
+        written = record(**kw)
+        if kw["event_type"] == "lease_acquired":
+            with RunLedger(db.db_path) as ctrl:
+                ctrl.submit_control_request("s", "r", "stop", expected_state=RunState.RUNNING)
+        return written
+
+    monkeypatch.setattr(db, "record_lease_event", interleave)
+    req = ExecutionRequest(execution_id="x", executable=sys.executable, arguments=[
+        "-c", "import time; time.sleep(0.15)"
+    ])
+    spec = StepSpec(step_id="x", request=req, devices=[gpu()])
+    result = worker.run_steps("r", [spec], allocation_id="a", project_id="p")
+    assert result.run.state == RunState.STOPPED
+    assert not store.list_active_leases()
+    assert not db.list_pending_control_requests("r")
+    assert not pids

@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
@@ -759,6 +760,7 @@ def run_with_lease(
     ledger: RunLedger | None = None,
     ttl_seconds: float | None = None,
     cancel_event: threading.Event | None = None,
+    before_launch: Callable[[], None] | None = None,
 ) -> tuple[ExecutionResult, LeaseRecord]:
     """Acquire a full GPU lease, validate ownership, renew heartbeat, execute, and release."""
     # Pre-validate run existence and current generation BEFORE acquiring any device lock.
@@ -860,6 +862,8 @@ def run_with_lease(
                 f"Lease {lease.lease_id} is no longer actively owned by attempt '{attempt_id}' "
                 f"(state={current_lease.state.value}, gen={current_lease.worker_generation})."
             )
+        if before_launch is not None:
+            before_launch()
     except BaseException:
         stop_renew.set()
         if renew_thread is not None and renew_thread.is_alive():
