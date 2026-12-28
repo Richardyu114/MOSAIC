@@ -392,6 +392,21 @@ class AllocationLeaseStore:
                 [allocation_id, *canonical_ids],
             ).fetchall()
             if conflicts:
+                # Persist newly observed alias evidence even on a refused acquire so a
+                # subsequent snapshot carrying only the alternate identifier cannot bypass
+                # an ACTIVE or QUARANTINED lock. Zero device_locks or leases are written.
+                if all_aliases:
+                    for alias_key, canonical in all_aliases:
+                        self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO device_aliases (allocation_id, alias_key, canonical_device_id)
+                            VALUES (?, ?, ?)
+                            """,
+                            (allocation_id, alias_key, canonical),
+                        )
+                    self._conn.execute("COMMIT")
+                else:
+                    self._conn.execute("ROLLBACK")
                 summary = ", ".join(
                     f"{r['device_id']}({r['state']}:{r['lease_id']})" for r in conflicts
                 )
@@ -452,7 +467,8 @@ class AllocationLeaseStore:
                 )
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
         return self.get_lease(lid)
 
@@ -561,7 +577,8 @@ class AllocationLeaseStore:
             )
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
         return self.get_lease(lease_id)
 
@@ -651,7 +668,8 @@ class AllocationLeaseStore:
                 self._conn.execute("DELETE FROM device_locks WHERE lease_id = ?", (lease_id,))
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
         return self.get_lease(lease_id)
 
@@ -691,7 +709,12 @@ def run_with_lease(
         ttl_seconds=ttl_seconds,
     )
 
-    # Guard ALL pre-launch setup: since dispatch has not begun, release cleanly on failure.
+    # Guard ALL pre-launch setup INCLUDING renewal thread startup and the final
+    # ownership/generation check executed AFTER renewal startup.
+    stop_renew = threading.Event()
+    renew_thread: threading.Thread | None = None
+    renewal_errors: list[str] = []
+
     try:
         if ledger is not None:
             ledger.record_lease_event(
@@ -713,7 +736,42 @@ def run_with_lease(
             }
         )
 
-        # Revalidate run generation and active lease ownership immediately before launch.
+        # Start renewal thread BEFORE final ownership check so startup errors
+        # unwind cleanly and interleavings during startup are caught.
+        if ttl_seconds is not None and ttl_seconds > 0:
+            interval = max(0.02, min(10.0, ttl_seconds / 3.0))
+            db_path = lease_store.db_path
+            max_retries = 3
+
+            def _renew_loop() -> None:
+                consecutive_failures = 0
+                try:
+                    with AllocationLeaseStore(db_path) as hb_store:
+                        while not stop_renew.wait(interval):
+                            try:
+                                hb_store.heartbeat(
+                                    lease.lease_id,
+                                    worker_generation=worker_generation,
+                                )
+                                consecutive_failures = 0
+                            except (KeyError, LeaseOwnershipError) as exc:
+                                renewal_errors.append(f"heartbeat_ownership_lost: {exc}")
+                                break
+                            except sqlite3.OperationalError as exc:
+                                consecutive_failures += 1
+                                if consecutive_failures >= max_retries:
+                                    renewal_errors.append(
+                                        f"heartbeat_persistent_failure ({consecutive_failures}x): {exc}"
+                                    )
+                                    break
+                                stop_renew.wait(min(interval, 0.05 * consecutive_failures))
+                except BaseException as exc:
+                    renewal_errors.append(f"heartbeat_loop_error: {exc}")
+
+            renew_thread = threading.Thread(target=_renew_loop, daemon=True)
+            renew_thread.start()
+
+        # Final pre-dispatch check: revalidate run generation and ACTIVE attempt ownership.
         if ledger is not None:
             run_now = ledger.get_run(run_id)
             if run_now.generation != worker_generation:
@@ -732,40 +790,34 @@ def run_with_lease(
                 f"(state={current_lease.state.value}, gen={current_lease.worker_generation})."
             )
     except BaseException:
+        stop_renew.set()
+        if renew_thread is not None and renew_thread.is_alive():
+            renew_thread.join(timeout=2.0)
         # Only release if still ACTIVE (never clear an externally quarantined lease).
         cur = lease_store.get_lease(lease.lease_id)
         if cur.state == LeaseState.ACTIVE and cur.worker_generation == worker_generation:
-            lease_store.release(
+            unwound = lease_store.release(
                 lease.lease_id,
                 worker_generation=worker_generation,
                 cleaned_up=True,
                 reason="pre_launch_setup_failed",
             )
+            if ledger is not None:
+                try:
+                    ledger.record_lease_event(
+                        run_id=run_id,
+                        attempt_id=attempt_id,
+                        lease_id=lease.lease_id,
+                        allocation_id=allocation_id,
+                        event_type="lease_released",
+                        worker_generation=worker_generation,
+                        device_ids=unwound.device_ids,
+                        gpu_seconds=unwound.gpu_seconds,
+                        reason=unwound.release_reason,
+                    )
+                except Exception:
+                    pass
         raise
-
-    # Renew heartbeat periodically in a background thread while the live child runs.
-    stop_renew = threading.Event()
-    renew_thread: threading.Thread | None = None
-    if ttl_seconds is not None and ttl_seconds > 0:
-        interval = max(0.02, min(10.0, ttl_seconds / 3.0))
-        db_path = lease_store.db_path
-
-        def _renew_loop() -> None:
-            try:
-                with AllocationLeaseStore(db_path) as hb_store:
-                    while not stop_renew.wait(interval):
-                        try:
-                            hb_store.heartbeat(
-                                lease.lease_id,
-                                worker_generation=worker_generation,
-                            )
-                        except (KeyError, LeaseOwnershipError):
-                            break
-            except Exception:
-                pass
-
-        renew_thread = threading.Thread(target=_renew_loop, daemon=True)
-        renew_thread.start()
 
     result: ExecutionResult | None = None
     try:
@@ -797,6 +849,11 @@ def run_with_lease(
         stop_renew.set()
         if renew_thread is not None:
             renew_thread.join(timeout=2.0)
+
+    if renewal_errors:
+        joined = "; ".join(renewal_errors)
+        combined = f"{result.error}; {joined}" if result.error else joined
+        result = result.model_copy(update={"error": combined})
 
     reason = (
         result.status.value

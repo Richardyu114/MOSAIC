@@ -105,20 +105,33 @@ def build_subprocess_env(
                     f"Requested gpu_ids {requested} exceed inherited {key} grant "
                     f"({sorted(granted_set)})."
                 )
-        mask = ",".join(requested)
-        result["HIP_VISIBLE_DEVICES"] = mask
-        result["ROCR_VISIBLE_DEVICES"] = mask
+        # ROCR_VISIBLE_DEVICES filters HSA agents first and renumbers them to 0..N-1.
+        # HIP_VISIBLE_DEVICES operates in that renumbered local ordinal space.
+        result["ROCR_VISIBLE_DEVICES"] = ",".join(requested)
+        result["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(len(requested)))
 
     if overrides:
         for key, value in overrides.items():
             if key in DEVICE_VISIBILITY_VARS:
                 override_set = set(_parse_mask(value))
                 if gpu_ids is not None:
-                    req_set = {str(g).strip() for g in gpu_ids if str(g).strip()}
-                    if override_set != req_set:
+                    req_list = [str(g).strip() for g in gpu_ids if str(g).strip()]
+                    req_set = set(req_list)
+                    local_ordinals = {str(i) for i in range(len(req_list))}
+                    valid_override = (
+                        override_set == local_ordinals
+                        if key == "HIP_VISIBLE_DEVICES"
+                        else override_set == req_set
+                    )
+                    if not valid_override:
+                        expected = (
+                            sorted(local_ordinals)
+                            if key == "HIP_VISIBLE_DEVICES"
+                            else sorted(req_set)
+                        )
                         raise ValueError(
                             f"env_overrides[{key!r}] ({sorted(override_set)}) conflicts "
-                            f"with requested gpu_ids ({sorted(req_set)})."
+                            f"with effective selector set ({expected})."
                         )
                 for inh_key, granted_set in inherited_masks.items():
                     if not override_set.issubset(granted_set):

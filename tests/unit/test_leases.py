@@ -385,8 +385,20 @@ def test_reordered_mask_binds_child_to_exact_locked_selector(tmp_path: Path) -> 
             devices=[ids_b[0]],  # acquires u1 with selector "1"
         )
         assert res_b.status == ExecutionStatus.SUCCEEDED
-        assert (res_b.stdout_raw or "").strip() == "1|1"
+        # ROCR selects physical GPU 1, HIP renumbers it to local ordinal 0.
+        assert (res_b.stdout_raw or "").strip() == "1|0"
         assert lease_b.state == LeaseState.RELEASED
+
+    # Verify multi-GPU non-default selectors [2, 5] and reordered [1, 0].
+    from mosaic.runner import build_subprocess_env
+
+    env_25 = build_subprocess_env({}, gpu_ids=["2", "5"])
+    assert env_25["ROCR_VISIBLE_DEVICES"] == "2,5"
+    assert env_25["HIP_VISIBLE_DEVICES"] == "0,1"
+
+    env_10 = build_subprocess_env({}, gpu_ids=["1", "0"])
+    assert env_10["ROCR_VISIBLE_DEVICES"] == "1,0"
+    assert env_10["HIP_VISIBLE_DEVICES"] == "0,1"
 
 
 def test_device_aliases_block_uuid_and_serial_in_both_orders(tmp_path: Path) -> None:
@@ -666,3 +678,162 @@ def test_sqlite_wait_excluded_from_ttl_and_live_heartbeat_renews_deadline(tmp_pa
         assert res.status == ExecutionStatus.SUCCEEDED
         assert l3.state == LeaseState.RELEASED
         assert l3.heartbeat_epoch > l3.acquired_epoch
+
+
+@pytest.mark.parametrize("state_mode", ["active", "quarantined"])
+@pytest.mark.parametrize("order", ["serial_first", "uuid_first"])
+def test_third_snapshot_alias_cannot_bypass_lock_or_quarantine(
+    tmp_path: Path, state_mode: str, order: str
+) -> None:
+    db_path = tmp_path / "resources.db"
+    serial_only = DeviceIdentity(
+        allocation_id="alloc-3", device_id="s0", runtime_index="0",
+        uuid=None, asic_serial="s0", id_source="asic_serial",
+    )
+    uuid_only = DeviceIdentity(
+        allocation_id="alloc-3", device_id="u0", runtime_index="0",
+        uuid="u0", asic_serial=None, id_source="uuid",
+    )
+    dual = DeviceIdentity(
+        allocation_id="alloc-3", device_id="u0", runtime_index="0",
+        uuid="u0", asic_serial="s0", id_source="uuid",
+    )
+    first, third = (serial_only, uuid_only) if order == "serial_first" else (uuid_only, serial_only)
+
+    with AllocationLeaseStore(db_path) as store:
+        la = store.acquire(
+            allocation_id="alloc-3", project_id="A", run_id="rA", attempt_id="a1",
+            worker_generation=1, devices=[first],
+        )
+        if state_mode == "quarantined":
+            store.release(la.lease_id, worker_generation=1, cleaned_up=False, reason="unclean")
+
+        # Rejected dual-ID request MUST still persist the connecting alias evidence.
+        with pytest.raises(LeaseConflictError):
+            store.acquire(
+                allocation_id="alloc-3", project_id="B", run_id="rB", attempt_id="a1",
+                worker_generation=1, devices=[dual],
+            )
+        # Third snapshot carrying only the alternate identifier must also be blocked.
+        with pytest.raises(LeaseConflictError):
+            store.acquire(
+                allocation_id="alloc-3", project_id="C", run_id="rC", attempt_id="a1",
+                worker_generation=1, devices=[third],
+            )
+        assert len(store.list_active_leases("alloc-3")) == (1 if state_mode == "active" else 0)
+        assert len(store.list_quarantined_leases("alloc-3")) == (1 if state_mode == "quarantined" else 0)
+
+
+def test_renewal_startup_failure_unwinds_and_ownership_checked_after_startup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from mosaic.domain.states import RunState
+
+    res_db = tmp_path / "resources.db"
+    ledger_db = tmp_path / "mosaic.db"
+    devs = _make_identities("alloc-rs", 1)
+    runner = LocalProcessRunner()
+    marker = tmp_path / "child_started"
+    real_start = threading.Thread.start
+
+    with AllocationLeaseStore(res_db) as store, RunLedger(ledger_db) as ledger:
+        ledger.create_run("r-rs")
+
+        # 1. Thread.start() failure unwinds ACTIVE lease and records lease_released.
+        def fail_start(self: threading.Thread) -> None:
+            if self._target and self._target.__name__ == "_renew_loop":
+                raise RuntimeError("can't start new thread")
+            real_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", fail_start)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            run_with_lease(
+                runner=runner, lease_store=store, ledger=ledger,
+                request=ExecutionRequest(
+                    execution_id="e1", executable=sys.executable,
+                    arguments=["-c", f"open({str(marker)!r}, 'w').write('bad')"],
+                ),
+                allocation_id="alloc-rs", project_id="p1", run_id="r-rs",
+                attempt_id="a1", worker_generation=1, devices=devs, ttl_seconds=1.0,
+            )
+        assert not marker.exists()
+        assert store.list_active_leases("alloc-rs") == []
+        assert any(e["event_type"] == "lease_released" for e in ledger.list_lease_events("r-rs"))
+
+        # 2. Generation change during renewal startup is caught BEFORE launching child.
+        ledger.transition_run("r-rs", RunState.RUNNING)
+
+        def bump_gen_on_start(self: threading.Thread) -> None:
+            if self._target and self._target.__name__ == "_renew_loop":
+                ledger.transition_run("r-rs", RunState.RECOVERING)
+                ledger.transition_run("r-rs", RunState.RUNNING)
+            real_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", bump_gen_on_start)
+        with pytest.raises(LeaseOwnershipError, match="Stale worker_generation"):
+            run_with_lease(
+                runner=runner, lease_store=store, ledger=ledger,
+                request=ExecutionRequest(
+                    execution_id="e2", executable=sys.executable,
+                    arguments=["-c", f"open({str(marker)!r}, 'w').write('bad')"],
+                ),
+                allocation_id="alloc-rs", project_id="p1", run_id="r-rs",
+                attempt_id="a2", worker_generation=1, devices=devs, ttl_seconds=1.0,
+            )
+        assert not marker.exists()
+        assert store.list_active_leases("alloc-rs") == []
+        monkeypatch.setattr(threading.Thread, "start", real_start)
+
+
+def test_heartbeat_retries_transient_error_and_surfaces_persistent_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+
+    res_db = tmp_path / "resources.db"
+    devs = _make_identities("alloc-hbr", 1)
+    runner = LocalProcessRunner()
+
+    real_hb = AllocationLeaseStore.heartbeat
+    calls = 0
+
+    def flaky_once(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("transient database is locked")
+        return real_hb(self, *args, **kwargs)
+
+    monkeypatch.setattr(AllocationLeaseStore, "heartbeat", flaky_once)
+    with AllocationLeaseStore(res_db) as store:
+        res_ok, l_ok = run_with_lease(
+            runner=runner, lease_store=store,
+            request=ExecutionRequest(
+                execution_id="e-flaky", executable=sys.executable,
+                arguments=["-c", "import time; time.sleep(0.35)"],
+                resources=ResourceLimits(timeout_seconds=5.0),
+            ),
+            allocation_id="alloc-hbr", project_id="p1", run_id="r1",
+            attempt_id="a1", worker_generation=1, devices=devs, ttl_seconds=0.12,
+        )
+        assert calls >= 2
+        assert l_ok.heartbeat_epoch > l_ok.acquired_epoch
+        assert res_ok.error is None
+
+    # Persistent failure surfaces diagnostic in result.error.
+    def always_fail(self, *args, **kwargs):
+        raise sqlite3.OperationalError("persistent disk IO error")
+
+    monkeypatch.setattr(AllocationLeaseStore, "heartbeat", always_fail)
+    with AllocationLeaseStore(res_db) as store:
+        res_bad, _ = run_with_lease(
+            runner=runner, lease_store=store,
+            request=ExecutionRequest(
+                execution_id="e-perm", executable=sys.executable,
+                arguments=["-c", "import time; time.sleep(0.45)"],
+                resources=ResourceLimits(timeout_seconds=5.0),
+            ),
+            allocation_id="alloc-hbr", project_id="p1", run_id="r2",
+            attempt_id="a1", worker_generation=1, devices=devs, ttl_seconds=0.12,
+        )
+        assert "heartbeat_persistent_failure" in (res_bad.error or "")
