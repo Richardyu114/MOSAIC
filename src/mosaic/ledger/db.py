@@ -92,6 +92,25 @@ CREATE TABLE IF NOT EXISTS control_requests (
     created_at TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES runs(run_id)
 );
+
+CREATE TABLE IF NOT EXISTS lease_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    allocation_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    worker_generation INTEGER NOT NULL,
+    device_ids_json TEXT NOT NULL,
+    gpu_seconds REAL NOT NULL DEFAULT 0.0,
+    timestamp TEXT NOT NULL,
+    reason TEXT,
+    FOREIGN KEY (run_id) REFERENCES runs(run_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lease_terminal_unique
+ON lease_events (allocation_id, lease_id)
+WHERE event_type IN ('lease_released', 'lease_quarantined');
 """
 
 
@@ -486,3 +505,111 @@ class RunLedger:
         except BaseException:
             self._conn.execute("ROLLBACK")
             raise
+
+    def record_lease_event(
+        self,
+        *,
+        run_id: str,
+        attempt_id: str,
+        lease_id: str,
+        allocation_id: str,
+        event_type: str,
+        worker_generation: int,
+        device_ids: list[str],
+        gpu_seconds: float = 0.0,
+        reason: str | None = None,
+    ) -> None:
+        now = _utc_now_iso()
+        is_terminal = event_type in {"lease_released", "lease_quarantined"}
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if is_terminal:
+                existing = self._conn.execute(
+                    """
+                    SELECT run_id, attempt_id, event_type, worker_generation,
+                           device_ids_json, gpu_seconds
+                    FROM lease_events
+                    WHERE allocation_id = ? AND lease_id = ?
+                      AND event_type IN ('lease_released', 'lease_quarantined')
+                    """,
+                    (allocation_id, lease_id),
+                ).fetchone()
+                if existing is not None:
+                    same = (
+                        existing["run_id"] == run_id
+                        and existing["attempt_id"] == attempt_id
+                        and existing["event_type"] == event_type
+                        and int(existing["worker_generation"]) == worker_generation
+                        and json.loads(existing["device_ids_json"]) == device_ids
+                        and abs(float(existing["gpu_seconds"]) - float(gpu_seconds)) < 1e-9
+                    )
+                    if same:
+                        self._conn.execute("COMMIT")
+                        return
+                    raise ValueError(
+                        f"Conflicting terminal lease event for allocation='{allocation_id}', "
+                        f"lease_id='{lease_id}'."
+                    )
+
+            self._conn.execute(
+                """
+                INSERT INTO lease_events (
+                    run_id, attempt_id, lease_id, allocation_id, event_type,
+                    worker_generation, device_ids_json, gpu_seconds, timestamp, reason
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    attempt_id,
+                    lease_id,
+                    allocation_id,
+                    event_type,
+                    worker_generation,
+                    json.dumps(device_ids),
+                    gpu_seconds,
+                    now,
+                    reason,
+                ),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def list_lease_events(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM lease_events
+            WHERE run_id = ?
+            ORDER BY id ASC
+            """,
+            (run_id,),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "run_id": row["run_id"],
+                "attempt_id": row["attempt_id"],
+                "lease_id": row["lease_id"],
+                "allocation_id": row["allocation_id"],
+                "event_type": row["event_type"],
+                "worker_generation": int(row["worker_generation"]),
+                "device_ids": json.loads(row["device_ids_json"]),
+                "gpu_seconds": float(row["gpu_seconds"]),
+                "timestamp": row["timestamp"],
+                "reason": row["reason"],
+            }
+            for row in rows
+        ]
+
+    def total_gpu_seconds(self, run_id: str) -> float:
+        row = self._conn.execute(
+            """
+            SELECT COALESCE(SUM(gpu_seconds), 0.0) AS total
+            FROM lease_events
+            WHERE run_id = ? AND event_type IN ('lease_released', 'lease_quarantined')
+            """,
+            (run_id,),
+        ).fetchone()
+        return float(row["total"]) if row is not None else 0.0
