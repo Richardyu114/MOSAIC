@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
@@ -526,6 +527,60 @@ class AllocationLeaseStore:
             ).fetchall()
         return [_row_to_lease(r) for r in rows]
 
+    def list_active_leases_for_run(
+        self,
+        project_id: str,
+        run_id: str,
+    ) -> list[LeaseRecord]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM leases
+            WHERE state = ? AND project_id = ? AND run_id = ?
+            ORDER BY acquired_epoch ASC
+            """,
+            (LeaseState.ACTIVE.value, project_id, run_id),
+        ).fetchall()
+        return [_row_to_lease(r) for r in rows]
+
+    def list_terminal_leases_for_run(
+        self,
+        project_id: str,
+        run_id: str,
+        *,
+        allocation_id: str | None = None,
+    ) -> list[LeaseRecord]:
+        if allocation_id is None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM leases
+                WHERE project_id = ? AND run_id = ? AND state IN (?, ?)
+                ORDER BY acquired_epoch ASC
+                """,
+                (
+                    project_id,
+                    run_id,
+                    LeaseState.RELEASED.value,
+                    LeaseState.QUARANTINED.value,
+                ),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM leases
+                WHERE project_id = ? AND run_id = ? AND allocation_id = ?
+                  AND state IN (?, ?)
+                ORDER BY acquired_epoch ASC
+                """,
+                (
+                    project_id,
+                    run_id,
+                    allocation_id,
+                    LeaseState.RELEASED.value,
+                    LeaseState.QUARANTINED.value,
+                ),
+            ).fetchall()
+        return [_row_to_lease(r) for r in rows]
+
     def check_stale_leases(self, *, now_epoch: float | None = None) -> list[LeaseRecord]:
         """Return ACTIVE leases past their heartbeat deadline for inspection.
 
@@ -705,6 +760,7 @@ def run_with_lease(
     ledger: RunLedger | None = None,
     ttl_seconds: float | None = None,
     cancel_event: threading.Event | None = None,
+    before_launch: Callable[[], None] | None = None,
 ) -> tuple[ExecutionResult, LeaseRecord]:
     """Acquire a full GPU lease, validate ownership, renew heartbeat, execute, and release."""
     # Pre-validate run existence and current generation BEFORE acquiring any device lock.
@@ -806,6 +862,8 @@ def run_with_lease(
                 f"Lease {lease.lease_id} is no longer actively owned by attempt '{attempt_id}' "
                 f"(state={current_lease.state.value}, gen={current_lease.worker_generation})."
             )
+        if before_launch is not None:
+            before_launch()
     except BaseException:
         stop_renew.set()
         if renew_thread is not None and renew_thread.is_alive():
