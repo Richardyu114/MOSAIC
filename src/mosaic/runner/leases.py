@@ -258,6 +258,15 @@ CREATE TABLE IF NOT EXISTS device_aliases (
     canonical_device_id TEXT NOT NULL,
     PRIMARY KEY (allocation_id, alias_key)
 );
+
+CREATE TABLE IF NOT EXISTS selector_locks (
+    allocation_id TEXT NOT NULL,
+    launch_selector TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (allocation_id, launch_selector),
+    FOREIGN KEY (lease_id) REFERENCES leases(lease_id)
+);
 """
 
 
@@ -391,10 +400,20 @@ class AllocationLeaseStore:
                 """,
                 [allocation_id, *canonical_ids],
             ).fetchall()
-            if conflicts:
+            sel_placeholders = ",".join("?" for _ in runtime_indices)
+            sel_conflicts = self._conn.execute(
+                f"""
+                SELECT launch_selector, lease_id, state
+                FROM selector_locks
+                WHERE allocation_id = ? AND launch_selector IN ({sel_placeholders})
+                """,
+                [allocation_id, *runtime_indices],
+            ).fetchall()
+            if conflicts or sel_conflicts:
                 # Persist newly observed alias evidence even on a refused acquire so a
                 # subsequent snapshot carrying only the alternate identifier cannot bypass
-                # an ACTIVE or QUARANTINED lock. Zero device_locks or leases are written.
+                # an ACTIVE or QUARANTINED lock. Zero device_locks, selector_locks, or
+                # leases are written.
                 if all_aliases:
                     for alias_key, canonical in all_aliases:
                         self._conn.execute(
@@ -407,12 +426,15 @@ class AllocationLeaseStore:
                     self._conn.execute("COMMIT")
                 else:
                     self._conn.execute("ROLLBACK")
-                summary = ", ".join(
+                parts = [
                     f"{r['device_id']}({r['state']}:{r['lease_id']})" for r in conflicts
-                )
+                ] + [
+                    f"selector:{r['launch_selector']}({r['state']}:{r['lease_id']})"
+                    for r in sel_conflicts
+                ]
                 raise LeaseConflictError(
                     f"Cannot acquire full device set [{', '.join(canonical_ids)}]; "
-                    f"conflicts: {summary}"
+                    f"conflicts: {', '.join(parts)}"
                 )
 
             # Sample timestamp AFTER acquiring SQLite lock and passing conflict checks,
@@ -456,6 +478,14 @@ class AllocationLeaseStore:
                     VALUES (?, ?, ?, ?)
                     """,
                     (allocation_id, dev_id, lid, LeaseState.ACTIVE.value),
+                )
+            for sel in runtime_indices:
+                self._conn.execute(
+                    """
+                    INSERT INTO selector_locks (allocation_id, launch_selector, lease_id, state)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (allocation_id, sel, lid, LeaseState.ACTIVE.value),
                 )
             for alias_key, canonical in all_aliases:
                 self._conn.execute(
@@ -648,6 +678,10 @@ class AllocationLeaseStore:
                     "UPDATE device_locks SET state = ? WHERE lease_id = ?",
                     (LeaseState.QUARANTINED.value, lease_id),
                 )
+                self._conn.execute(
+                    "UPDATE selector_locks SET state = ? WHERE lease_id = ?",
+                    (LeaseState.QUARANTINED.value, lease_id),
+                )
             else:
                 self._conn.execute(
                     """
@@ -666,6 +700,7 @@ class AllocationLeaseStore:
                     ),
                 )
                 self._conn.execute("DELETE FROM device_locks WHERE lease_id = ?", (lease_id,))
+                self._conn.execute("DELETE FROM selector_locks WHERE lease_id = ?", (lease_id,))
             self._conn.execute("COMMIT")
         except BaseException:
             if self._conn.in_transaction:

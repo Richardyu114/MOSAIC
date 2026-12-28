@@ -837,3 +837,91 @@ def test_heartbeat_retries_transient_error_and_surfaces_persistent_failure(
             attempt_id="a1", worker_generation=1, devices=devs, ttl_seconds=0.12,
         )
         assert "heartbeat_persistent_failure" in (res_bad.error or "")
+
+
+def test_inherited_rocr_hip_grant_composed_before_validation(tmp_path: Path) -> None:
+    from mosaic.runner import build_subprocess_env
+
+    # Inherited ROCR=1,2 + HIP=1 resolves to physical GPU 2 only; requesting selector 1 must fail.
+    marker = tmp_path / "should_not_run"
+    with pytest.raises(ValueError, match="exceed inherited effective device grant"):
+        build_subprocess_env(
+            {"ROCR_VISIBLE_DEVICES": "1,2", "HIP_VISIBLE_DEVICES": "1"},
+            gpu_ids=["1"],
+        )
+
+    res_bad = LocalProcessRunner(
+        base_env={"ROCR_VISIBLE_DEVICES": "1,2", "HIP_VISIBLE_DEVICES": "1"}
+    ).run(
+        ExecutionRequest(
+            execution_id="exec-bad-grant",
+            executable=sys.executable,
+            arguments=["-c", f"open({str(marker)!r}, 'w').write('bad')"],
+            resources=ResourceLimits(gpu_ids=["1"]),
+        )
+    )
+    assert res_bad.status == ExecutionStatus.LAUNCH_FAILED
+    assert res_bad.pid is None
+    assert not marker.exists()
+
+    # Inherited ROCR=2,5 with gpu_ids=["2","5"] and matching local HIP=0,1 override succeeds.
+    env_ok = build_subprocess_env(
+        {"ROCR_VISIBLE_DEVICES": "2,5"},
+        gpu_ids=["2", "5"],
+        overrides={"HIP_VISIBLE_DEVICES": "0,1"},
+    )
+    assert env_ok["ROCR_VISIBLE_DEVICES"] == "2,5"
+    assert env_ok["HIP_VISIBLE_DEVICES"] == "0,1"
+
+
+@pytest.mark.parametrize("state_mode", ["active", "quarantined"])
+@pytest.mark.parametrize("order", ["serial_first", "uuid_first"])
+def test_disjoint_ids_cannot_reuse_protected_selector(
+    tmp_path: Path, state_mode: str, order: str
+) -> None:
+    db_path = tmp_path / "resources.db"
+    serial_only = DeviceIdentity(
+        allocation_id="alloc-sel", device_id="s0", runtime_index="0",
+        launch_selector="0", uuid=None, asic_serial="s0", id_source="asic_serial",
+    )
+    uuid_only = DeviceIdentity(
+        allocation_id="alloc-sel", device_id="u0", runtime_index="0",
+        launch_selector="0", uuid="u0", asic_serial=None, id_source="uuid",
+    )
+    other_selector = DeviceIdentity(
+        allocation_id="alloc-sel", device_id="u1", runtime_index="1",
+        launch_selector="1", uuid="u1", asic_serial=None, id_source="uuid",
+    )
+    first, second = (serial_only, uuid_only) if order == "serial_first" else (uuid_only, serial_only)
+
+    with AllocationLeaseStore(db_path) as store:
+        la = store.acquire(
+            allocation_id="alloc-sel", project_id="A", run_id="rA", attempt_id="a1",
+            worker_generation=1, devices=[first],
+        )
+        if state_mode == "quarantined":
+            store.release(la.lease_id, worker_generation=1, cleaned_up=False, reason="unclean")
+
+    # Reopen store with NO intervening dual-ID snapshot: selector "0" must still be blocked.
+    with AllocationLeaseStore(db_path) as store:
+        with pytest.raises(LeaseConflictError, match="selector:0"):
+            store.acquire(
+                allocation_id="alloc-sel", project_id="B", run_id="rB", attempt_id="a1",
+                worker_generation=1, devices=[second],
+            )
+        # Distinct selector "1" is allowed.
+        lb = store.acquire(
+            allocation_id="alloc-sel", project_id="B", run_id="rB", attempt_id="a2",
+            worker_generation=1, devices=[other_selector],
+        )
+        store.release(lb.lease_id, worker_generation=1, cleaned_up=True)
+
+        # Confirmed release frees selector "0" for reuse.
+        if state_mode == "active":
+            store.release(la.lease_id, worker_generation=1, cleaned_up=True)
+            lc = store.acquire(
+                allocation_id="alloc-sel", project_id="C", run_id="rC", attempt_id="a1",
+                worker_generation=1, devices=[second],
+            )
+            assert lc.state == LeaseState.ACTIVE
+            store.release(lc.lease_id, worker_generation=1, cleaned_up=True)
