@@ -269,39 +269,54 @@ class LocalProcessRunner:
                 error=sanitize_text(str(exc)),
             )
 
-        assert proc.stdout is not None and proc.stderr is not None
-        try:
-            pgid = os.getpgid(proc.pid)
-        except OSError:
-            pgid = proc.pid
-
-        out_collector = _StreamCollector(
-            proc.stdout,
-            max_tail_chars=request.resources.max_tail_chars,
-            log_handle=stdout_handle,
-            capture_raw=request.capture_stdout_for_parsing,
-            max_capture_bytes=request.resources.max_capture_bytes,
-        )
-        err_collector = _StreamCollector(
-            proc.stderr,
-            max_tail_chars=request.resources.max_tail_chars,
-            log_handle=stderr_handle,
-        )
-
+        # Protect the ENTIRE post-spawn lifetime from the very first line after Popen.
+        pgid = proc.pid
+        out_collector: _StreamCollector | None = None
+        err_collector: _StreamCollector | None = None
         timeout = request.resources.timeout_seconds
         deadline = (start + timeout) if timeout is not None else None
         timed_out = False
         cancelled = False
+        collector_aborted = False
         cleaned_up = True
         exited_normally = False
-        out_joined = False
-        err_joined = False
+        out_joined = True
+        err_joined = True
 
         try:
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = proc.pid
+
+            assert proc.stdout is not None and proc.stderr is not None
+            out_collector = _StreamCollector(
+                proc.stdout,
+                max_tail_chars=request.resources.max_tail_chars,
+                log_handle=stdout_handle,
+                capture_raw=request.capture_stdout_for_parsing,
+                max_capture_bytes=request.resources.max_capture_bytes,
+            )
+            stdout_handle = None
+            err_collector = _StreamCollector(
+                proc.stderr,
+                max_tail_chars=request.resources.max_tail_chars,
+                log_handle=stderr_handle,
+            )
+            stderr_handle = None
+
             out_collector.start()
             err_collector.start()
 
             while proc.poll() is None:
+                if out_collector.error is not None or err_collector.error is not None:
+                    collector_aborted = True
+                    cleaned_up = terminate_process_group(
+                        proc,
+                        pgid,
+                        grace_period_seconds=request.resources.grace_period_seconds,
+                    )
+                    break
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
                     cleaned_up = terminate_process_group(
@@ -328,8 +343,8 @@ class LocalProcessRunner:
                         grace_period_seconds=request.resources.grace_period_seconds,
                     )
         except BaseException:
-            # Guarantee owned process group cleanup on ANY exception (e.g. KeyboardInterrupt
-            # or reader start failure) before re-raising.
+            # Guarantee owned process group cleanup on ANY exception (including
+            # constructor errors, start failures, and KeyboardInterrupt) before re-raising.
             terminate_process_group(
                 proc,
                 pgid,
@@ -337,10 +352,34 @@ class LocalProcessRunner:
             )
             raise
         finally:
-            out_collector.close_if_unstarted()
-            err_collector.close_if_unstarted()
-            out_joined = out_collector.join(timeout=5.0)
-            err_joined = err_collector.join(timeout=5.0)
+            if out_collector is not None:
+                out_collector.close_if_unstarted()
+                out_joined = out_collector.join(timeout=5.0)
+            else:
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                if stdout_handle is not None:
+                    try:
+                        stdout_handle.close()
+                    except OSError:
+                        pass
+            if err_collector is not None:
+                err_collector.close_if_unstarted()
+                err_joined = err_collector.join(timeout=5.0)
+            else:
+                if proc.stderr is not None:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+                if stderr_handle is not None:
+                    try:
+                        stderr_handle.close()
+                    except OSError:
+                        pass
 
         duration = max(0.0, time.monotonic() - start)
         errors: list[str] = []
@@ -350,6 +389,8 @@ class LocalProcessRunner:
         elif timed_out:
             status = ExecutionStatus.TIMED_OUT
             errors.append(f"Command '{request.executable}' timed out after {timeout}s")
+        elif collector_aborted:
+            status = ExecutionStatus.FAILED
         elif exited_normally and proc.returncode == 0:
             status = ExecutionStatus.SUCCEEDED
         else:

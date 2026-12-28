@@ -626,3 +626,127 @@ def test_raw_capture_excluded_and_truncated_or_stdout_error_sanitized() -> None:
         )
     )
     assert trunc_res.stdout_truncated is True
+
+
+def test_runner_reaps_child_when_second_collector_constructor_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import mosaic.runner.local as local_mod
+
+    real_cls = local_mod._StreamCollector
+    calls = 0
+
+    class _FailSecond(real_cls):  # type: ignore[misc,valid-type]
+        def __init__(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("Simulated second collector constructor failure")
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(local_mod, "_StreamCollector", _FailSecond)
+    pid_file = tmp_path / "ctor_fail.pid"
+    script = (
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    try:
+        LocalProcessRunner().run(
+            ExecutionRequest(
+                execution_id="exec-ctor-fail",
+                executable=sys.executable,
+                arguments=["-c", script, str(pid_file)],
+                resources=ResourceLimits(timeout_seconds=30.0, grace_period_seconds=0.5),
+            )
+        )
+        raise AssertionError("Expected RuntimeError from second collector constructor")
+    except RuntimeError as exc:
+        assert "second collector" in str(exc)
+
+    if pid_file.exists():
+        assert _wait_pid_gone(int(pid_file.read_text(encoding="utf-8")))
+
+
+def test_runner_aborts_sleeping_child_promptly_on_fatal_collector_error_with_no_deadline(
+    monkeypatch,
+) -> None:
+    import mosaic.runner.local as local_mod
+
+    def fail_on_ready(self, text: str) -> None:
+        if "BOOM" in text:
+            raise OSError("Simulated fatal log write failure")
+
+    monkeypatch.setattr(local_mod._StreamCollector, "_emit_sanitized", fail_on_ready)
+    start = time.monotonic()
+    res = LocalProcessRunner().run(
+        ExecutionRequest(
+            execution_id="exec-fatal-reader",
+            executable=sys.executable,
+            arguments=["-c", "import time; print('BOOM', flush=True); time.sleep(60)"],
+            resources=ResourceLimits(timeout_seconds=None, grace_period_seconds=0.5),
+        )
+    )
+    elapsed = time.monotonic() - start
+    assert elapsed < 5.0, f"Runner waited too long after fatal collector error: {elapsed:.2f}s"
+    assert res.status == ExecutionStatus.FAILED
+    assert res.cleaned_up is True
+    assert "collector error" in (res.error or "")
+
+
+def test_sanitizer_prefixed_long_line_and_overlong_url_redaction() -> None:
+    # 1. Prefixed no-newline line stays strictly bounded (no cut == 0 stall).
+    san = LineBufferSanitizer(max_pending_chars=4096)
+    san.feed("progress ")
+    for _ in range(512):
+        san.feed("x" * 4096)
+        assert san.pending_size <= 4096
+    san.flush()
+
+    # 2. 30,000-char query URL with synthetic marker near the end, followed by normal line.
+    san2 = LineBufferSanitizer(max_pending_chars=4096)
+    marker = "synthetic-late-query-marker-xyz"
+    chunks = [
+        "prefix https://user:secret-pw@example.invalid/pkg?",
+        *("a" * 3000 for _ in range(10)),
+        f"&token={marker}\n",
+        "NEXT_LINE_OK\n",
+    ]
+    out = "".join(san2.feed(c) for c in chunks) + san2.flush()
+    assert "secret-pw" not in out
+    assert marker not in out
+    assert "NEXT_LINE_OK" in out
+
+
+def test_explicitly_empty_inherited_mask_is_preserved_and_blocks_launch() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="exceed inherited"):
+        build_subprocess_env(
+            {"HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": ""},
+            gpu_ids=["0"],
+        )
+
+    with pytest.raises(ValueError, match="widens inherited"):
+        build_subprocess_env(
+            {"HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": ""},
+            overrides={"HIP_VISIBLE_DEVICES": "0"},
+        )
+
+    # Absent mask remains unrestricted.
+    env_unset = build_subprocess_env({}, gpu_ids=["0"])
+    assert env_unset["HIP_VISIBLE_DEVICES"] == "0"
+
+    # Runner refuses launch with LAUNCH_FAILED on empty inherited mask.
+    res = LocalProcessRunner(
+        base_env={"HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": ""}
+    ).run(
+        ExecutionRequest(
+            execution_id="exec-empty-grant",
+            executable=sys.executable,
+            arguments=["-c", "print('should-not-run')"],
+            resources=ResourceLimits(gpu_ids=["0"]),
+        )
+    )
+    assert res.status == ExecutionStatus.LAUNCH_FAILED
+    assert res.pid is None

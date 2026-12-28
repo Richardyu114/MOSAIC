@@ -7,6 +7,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+")
 _LINE_BREAK_RE = re.compile(r"[\r\n]")
+_URL_END_RE = re.compile(r"[\s'\"<>]")
 
 
 def sanitize_url(url: str) -> str:
@@ -34,16 +35,17 @@ def sanitize_tail(text: str, limit: int = 2000) -> str:
 
 
 class LineBufferSanitizer:
-    """Incrementally sanitizes streaming text with bounded pending memory.
+    """Incrementally sanitizes streaming text with strictly bounded pending memory.
 
-    Flushes on `\\n` or `\\r`, and caps the unfinished line buffer at
-    `max_pending_chars` so multi-megabyte no-newline output cannot grow memory
-    without bound while still keeping URLs intact across chunk boundaries.
+    Flushes on `\\n` or `\\r`, guarantees forward progress when no delimiter is
+    present, and retains redaction state across chunk boundaries for overlong
+    URLs so trailing query/token fragments can never leak into logs or tails.
     """
 
     def __init__(self, max_pending_chars: int = 16384) -> None:
         self._max_pending_chars = max(1024, max_pending_chars)
         self._pending = ""
+        self._in_redacted_url = False
 
     @property
     def pending_size(self) -> int:
@@ -55,21 +57,35 @@ class LineBufferSanitizer:
         self._pending += chunk
         emitted: list[str] = []
 
-        # Emit everything up to and including the last newline / carriage return.
-        last_break = -1
-        for match in _LINE_BREAK_RE.finditer(self._pending):
-            last_break = match.start()
-        if last_break != -1:
-            complete = self._pending[: last_break + 1]
-            self._pending = self._pending[last_break + 1 :]
-            emitted.append(sanitize_text(complete))
+        while self._pending:
+            # If we are inside an already-redacted overlong URL, discard until its delimiter.
+            if self._in_redacted_url:
+                end_match = _URL_END_RE.search(self._pending)
+                if end_match is None:
+                    self._pending = ""
+                    break
+                # Keep the delimiter and anything after it for normal processing.
+                self._pending = self._pending[end_match.start() :]
+                self._in_redacted_url = False
+                continue
 
-        # Bound any very long unfinished token/line while avoiding splitting an active URL.
-        if len(self._pending) > self._max_pending_chars:
+            # Emit everything up to and including the last newline / carriage return.
+            last_break = -1
+            for match in _LINE_BREAK_RE.finditer(self._pending):
+                last_break = match.start()
+            if last_break != -1:
+                complete = self._pending[: last_break + 1]
+                self._pending = self._pending[last_break + 1 :]
+                emitted.append(sanitize_text(complete))
+                continue
+
+            if len(self._pending) <= self._max_pending_chars:
+                break
+
+            # Guarantee strictly positive progress: ignore cut == 0 (e.g., leading space).
             cut = self._pending.rfind(" ", 0, self._max_pending_chars)
-            if cut == -1:
+            if cut <= 0:
                 cut = self._max_pending_chars
-                # If an open URL starts in the trailing window, keep it together unless huge.
                 last_http = max(
                     self._pending.rfind("https://", 0, cut),
                     self._pending.rfind("http://", 0, cut),
@@ -77,14 +93,17 @@ class LineBufferSanitizer:
                 if last_http > 0:
                     cut = last_http
                 elif last_http == 0:
-                    # Single gigantic unbroken URL token: sanitize what we have so far
-                    # without leaking query/userinfo by redacting from '?' onward.
-                    q_idx = self._pending.find("?")
-                    if q_idx != -1:
-                        emitted.append(sanitize_url(self._pending[:cut]))
-                        self._pending = "[REDACTED]"
-                        return "".join(emitted)
-                    cut = self._max_pending_chars
+                    # Single overlong URL spanning past max_pending_chars: emit sanitized
+                    # base URL if complete enough and suppress everything until URL delimiter.
+                    sanitized = sanitize_url(self._pending[:cut])
+                    if "?" in self._pending[:cut] or "#" in self._pending[:cut]:
+                        emitted.append(sanitized + "[REDACTED]")
+                    else:
+                        emitted.append(sanitized)
+                    self._pending = ""
+                    self._in_redacted_url = True
+                    continue
+
             prefix = self._pending[:cut]
             self._pending = self._pending[cut:]
             emitted.append(sanitize_text(prefix))
@@ -92,6 +111,10 @@ class LineBufferSanitizer:
         return "".join(emitted)
 
     def flush(self) -> str:
+        if self._in_redacted_url:
+            self._in_redacted_url = False
+            self._pending = ""
+            return ""
         if not self._pending:
             return ""
         out = sanitize_text(self._pending)

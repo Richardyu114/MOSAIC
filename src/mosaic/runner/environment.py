@@ -89,10 +89,11 @@ def build_subprocess_env(
         if _is_allowed(key, allowed):
             result[key] = value
 
+    # Preserve explicitly empty masks ("") as an empty grant (set()), distinct from unset keys.
     inherited_masks: dict[str, set[str]] = {
         key: set(_parse_mask(source[key]))
         for key in DEVICE_VISIBILITY_VARS
-        if key in source and source[key].strip() != ""
+        if key in source
     }
 
     if gpu_ids is not None:
