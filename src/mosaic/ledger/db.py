@@ -22,6 +22,14 @@ class StaleStateError(ValueError):
     """Raised when a run state transition loses an optimistic concurrency check."""
 
 
+class StepBusyError(RuntimeError):
+    """Raised when a step already has a running attempt."""
+
+
+class StepAlreadyCompleteError(RuntimeError):
+    """Raised when a step already has a sealed checkpoint."""
+
+
 class ControlRequestConflictError(ValueError):
     """Raised when a request_id is reused for a different run_id or action."""
 
@@ -107,6 +115,10 @@ CREATE TABLE IF NOT EXISTS attempts (
     metadata_json TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES runs(run_id)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attempt_active_unique
+ON attempts (run_id, step_id)
+WHERE status = 'running';
 
 CREATE TABLE IF NOT EXISTS checkpoints (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -545,12 +557,41 @@ class RunLedger:
         step_id: str,
         *,
         worker_generation: int,
+        require_state: RunState | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         now = _utc_now_iso()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            self._assert_generation(run_id, worker_generation)
+            row = self._conn.execute(
+                "SELECT state, generation FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Run not found: {run_id}")
+            if int(row["generation"]) != worker_generation:
+                raise StaleStateError(
+                    f"Stale generation for {run_id}: expected {worker_generation}, got {row['generation']}"
+                )
+            if require_state is not None and RunState(row["state"]) != require_state:
+                raise StaleStateError(
+                    f"Run {run_id} is not in required state {require_state.value} (got {row['state']})"
+                )
+            cp = self._conn.execute(
+                "SELECT 1 FROM checkpoints WHERE run_id = ? AND step_id = ?",
+                (run_id, step_id),
+            ).fetchone()
+            if cp is not None:
+                raise StepAlreadyCompleteError(
+                    f"Step '{step_id}' in run '{run_id}' already has a sealed checkpoint."
+                )
+            active = self._conn.execute(
+                "SELECT attempt_id FROM attempts WHERE run_id = ? AND step_id = ? AND status = 'running'",
+                (run_id, step_id),
+            ).fetchone()
+            if active is not None:
+                raise StepBusyError(
+                    f"Step '{step_id}' in run '{run_id}' already has running attempt '{active['attempt_id']}'."
+                )
             self._conn.execute(
                 """
                 INSERT INTO attempts (
@@ -574,6 +615,88 @@ class RunLedger:
                         {
                             "attempt_id": attempt_id,
                             "step_id": step_id,
+                            "worker_generation": worker_generation,
+                        }
+                    ),
+                ),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def complete_step_attempt(
+        self,
+        run_id: str,
+        step_id: str,
+        attempt_id: str,
+        *,
+        worker_generation: int,
+        gpu_seconds: float = 0.0,
+        state: dict[str, Any] | None = None,
+    ) -> None:
+        """Atomically mark attempt succeeded, seal checkpoint, and emit both events."""
+        now = _utc_now_iso()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._assert_generation(run_id, worker_generation)
+            cur = self._conn.execute(
+                """
+                UPDATE attempts
+                SET status = 'succeeded', exit_reason = 'ok', gpu_seconds = ?, ended_at = ?
+                WHERE attempt_id = ? AND run_id = ? AND step_id = ?
+                  AND worker_generation = ? AND status = 'running'
+                """,
+                (gpu_seconds, now, attempt_id, run_id, step_id, worker_generation),
+            )
+            if cur.rowcount != 1:
+                raise StaleStateError(
+                    f"Cannot complete attempt '{attempt_id}' for step '{step_id}' "
+                    f"in run '{run_id}' under generation {worker_generation}"
+                )
+            self._conn.execute(
+                """
+                INSERT INTO checkpoints (
+                    run_id, step_id, worker_generation, attempt_id, state_json, sealed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, step_id, worker_generation, attempt_id, json.dumps(state or {}), now),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO events (run_id, event_type, timestamp, payload_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    "attempt_finished",
+                    now,
+                    json.dumps(
+                        {
+                            "attempt_id": attempt_id,
+                            "status": "succeeded",
+                            "exit_reason": "ok",
+                            "gpu_seconds": gpu_seconds,
+                            "worker_generation": worker_generation,
+                        }
+                    ),
+                ),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO events (run_id, event_type, timestamp, payload_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    "checkpoint_sealed",
+                    now,
+                    json.dumps(
+                        {
+                            "step_id": step_id,
+                            "attempt_id": attempt_id,
                             "worker_generation": worker_generation,
                         }
                     ),
@@ -672,6 +795,19 @@ class RunLedger:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             self._assert_generation(run_id, worker_generation)
+            # Require an existing successful attempt matching run, step, and generation.
+            att = self._conn.execute(
+                """
+                SELECT status FROM attempts
+                WHERE attempt_id = ? AND run_id = ? AND step_id = ? AND worker_generation = ?
+                """,
+                (attempt_id, run_id, step_id, worker_generation),
+            ).fetchone()
+            if att is None or att["status"] != "succeeded":
+                raise ValueError(
+                    f"Cannot seal checkpoint for step '{step_id}': attempt '{attempt_id}' "
+                    f"is missing, mismatched, or not succeeded under generation {worker_generation}."
+                )
             self._conn.execute(
                 """
                 INSERT INTO checkpoints (
@@ -727,6 +863,28 @@ class RunLedger:
             for r in rows
         ]
 
+    def list_pending_control_requests(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT request_id, run_id, action, expected_state, status, created_at
+            FROM control_requests
+            WHERE run_id = ? AND status = 'accepted'
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (run_id,),
+        ).fetchall()
+        return [
+            {
+                "request_id": str(r["request_id"]),
+                "run_id": str(r["run_id"]),
+                "action": str(r["action"]),
+                "expected_state": r["expected_state"],
+                "status": str(r["status"]),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+
     def complete_control_request(
         self,
         request_id: str,
@@ -738,7 +896,7 @@ class RunLedger:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._conn.execute(
-                "SELECT run_id, action, status FROM control_requests WHERE request_id = ?",
+                "SELECT run_id, action, status, result_json FROM control_requests WHERE request_id = ?",
                 (request_id,),
             ).fetchone()
             if row is None:
@@ -746,11 +904,33 @@ class RunLedger:
             run_id = str(row["run_id"])
             self._assert_generation(run_id, worker_generation)
             if row["status"] == "completed":
-                self._conn.execute("COMMIT")
-                return
+                prev = json.loads(row["result_json"])
+                if prev.get("outcome") == outcome:
+                    self._conn.execute("COMMIT")
+                    return
+                raise ValueError(
+                    f"Control request '{request_id}' already completed with outcome "
+                    f"'{prev.get('outcome')}', not '{outcome}'."
+                )
+            if row["status"] != "accepted":
+                raise ValueError(
+                    f"Cannot complete control request '{request_id}' in status '{row['status']}'."
+                )
+            completed_payload = {
+                "request_id": request_id,
+                "status": "completed",
+                "action": str(row["action"]),
+                "outcome": outcome,
+                "worker_generation": worker_generation,
+                "completed_at": now,
+            }
             self._conn.execute(
-                "UPDATE control_requests SET status = 'completed', completed_at = ? WHERE request_id = ?",
-                (now, request_id),
+                """
+                UPDATE control_requests
+                SET status = 'completed', completed_at = ?, result_json = ?
+                WHERE request_id = ?
+                """,
+                (now, json.dumps(completed_payload), request_id),
             )
             self._conn.execute(
                 """
@@ -761,14 +941,7 @@ class RunLedger:
                     run_id,
                     "control_request_completed",
                     now,
-                    json.dumps(
-                        {
-                            "request_id": request_id,
-                            "action": row["action"],
-                            "outcome": outcome,
-                            "worker_generation": worker_generation,
-                        }
-                    ),
+                    json.dumps(completed_payload),
                 ),
             )
             self._conn.execute("COMMIT")
@@ -909,7 +1082,7 @@ class RunLedger:
         device_ids: list[str],
         gpu_seconds: float = 0.0,
         reason: str | None = None,
-    ) -> None:
+    ) -> bool:
         now = _utc_now_iso()
         is_terminal = event_type in {"lease_released", "lease_quarantined"}
         self._conn.execute("BEGIN IMMEDIATE")
@@ -936,7 +1109,7 @@ class RunLedger:
                     )
                     if same:
                         self._conn.execute("COMMIT")
-                        return
+                        return False
                     raise ValueError(
                         f"Conflicting terminal lease event for allocation='{allocation_id}', "
                         f"lease_id='{lease_id}'."
@@ -964,8 +1137,10 @@ class RunLedger:
                 ),
             )
             self._conn.execute("COMMIT")
+            return True
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
 
     def list_lease_events(self, run_id: str) -> list[dict[str, Any]]:

@@ -7,6 +7,8 @@ from mosaic.ledger.db import (
     RunLedger,
     RunRecord,
     StaleStateError,
+    StepAlreadyCompleteError,
+    StepBusyError,
 )
 
 __all__ = [
@@ -16,5 +18,7 @@ __all__ = [
     "RunLedger",
     "RunRecord",
     "StaleStateError",
+    "StepAlreadyCompleteError",
+    "StepBusyError",
     "seal_artifact_dir",
 ]

@@ -526,6 +526,60 @@ class AllocationLeaseStore:
             ).fetchall()
         return [_row_to_lease(r) for r in rows]
 
+    def list_active_leases_for_run(
+        self,
+        project_id: str,
+        run_id: str,
+    ) -> list[LeaseRecord]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM leases
+            WHERE state = ? AND project_id = ? AND run_id = ?
+            ORDER BY acquired_epoch ASC
+            """,
+            (LeaseState.ACTIVE.value, project_id, run_id),
+        ).fetchall()
+        return [_row_to_lease(r) for r in rows]
+
+    def list_terminal_leases_for_run(
+        self,
+        project_id: str,
+        run_id: str,
+        *,
+        allocation_id: str | None = None,
+    ) -> list[LeaseRecord]:
+        if allocation_id is None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM leases
+                WHERE project_id = ? AND run_id = ? AND state IN (?, ?)
+                ORDER BY acquired_epoch ASC
+                """,
+                (
+                    project_id,
+                    run_id,
+                    LeaseState.RELEASED.value,
+                    LeaseState.QUARANTINED.value,
+                ),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM leases
+                WHERE project_id = ? AND run_id = ? AND allocation_id = ?
+                  AND state IN (?, ?)
+                ORDER BY acquired_epoch ASC
+                """,
+                (
+                    project_id,
+                    run_id,
+                    allocation_id,
+                    LeaseState.RELEASED.value,
+                    LeaseState.QUARANTINED.value,
+                ),
+            ).fetchall()
+        return [_row_to_lease(r) for r in rows]
+
     def check_stale_leases(self, *, now_epoch: float | None = None) -> list[LeaseRecord]:
         """Return ACTIVE leases past their heartbeat deadline for inspection.
 
