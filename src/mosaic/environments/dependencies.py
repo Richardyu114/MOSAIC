@@ -13,6 +13,7 @@ from mosaic.environments.python import verify_managed_ownership
 from mosaic.probes import ProbeCommandOutput, ProbeRunner
 from mosaic.probes.python_info import run_python_info_probe
 from mosaic.runner import (
+    INSTALLER_ENV_ALLOWLIST,
     ExecutionRequest,
     ExecutionStatus,
     LocalProcessRunner,
@@ -29,6 +30,7 @@ def _default_install_runner(cmd: list[str]) -> ProbeCommandOutput:
         execution_id="pip-install",
         executable=cmd[0],
         arguments=cmd[1:],
+        env_allowlist=list(INSTALLER_ENV_ALLOWLIST),
         capture_stdout_for_parsing=False,
         resources=ResourceLimits(timeout_seconds=600.0),
     )
@@ -37,11 +39,16 @@ def _default_install_runner(cmd: list[str]) -> ProbeCommandOutput:
         return ProbeCommandOutput(124, res.stdout_tail, res.error or res.stderr_tail)
     if res.status == ExecutionStatus.LAUNCH_FAILED:
         return ProbeCommandOutput(127, "", res.error or "launch failed")
-    return ProbeCommandOutput(
-        res.returncode if res.returncode is not None else 1,
-        res.stdout_tail,
-        res.stderr_tail,
-    )
+    if res.status == ExecutionStatus.CANCELLED:
+        return ProbeCommandOutput(130, res.stdout_tail, res.error or "cancelled")
+    if not res.cleaned_up or res.status == ExecutionStatus.FAILED:
+        rc = res.returncode if (res.returncode is not None and res.returncode != 0) else 1
+        return ProbeCommandOutput(
+            rc,
+            res.stdout_tail,
+            res.error or res.stderr_tail,
+        )
+    return ProbeCommandOutput(0, res.stdout_tail, res.stderr_tail)
 
 
 def install_dependencies(

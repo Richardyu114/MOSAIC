@@ -4,6 +4,8 @@ from mosaic.runner.cleanup import terminate_process_group
 from mosaic.runner.environment import (
     DEFAULT_ENV_ALLOWLIST,
     DEFAULT_ENV_PREFIX_ALLOWLIST,
+    DEVICE_VISIBILITY_VARS,
+    INSTALLER_ENV_ALLOWLIST,
     build_subprocess_env,
 )
 from mosaic.runner.local import LocalProcessRunner
@@ -24,6 +26,8 @@ from mosaic.runner.redaction import (
 __all__ = [
     "DEFAULT_ENV_ALLOWLIST",
     "DEFAULT_ENV_PREFIX_ALLOWLIST",
+    "DEVICE_VISIBILITY_VARS",
+    "INSTALLER_ENV_ALLOWLIST",
     "ExecutionRequest",
     "ExecutionResult",
     "ExecutionStatus",

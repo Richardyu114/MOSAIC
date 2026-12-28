@@ -325,3 +325,304 @@ def test_real_offline_wheel_install_verify_export_and_cleanup(tmp_path: Path) ->
     assert exported.is_file()
     assert remove_managed_environment(ws, "offline-b1") is True
     assert verify_environment(ws, "offline-b1")["reason"] == "interpreter_missing"
+
+
+def test_runner_pre_cancelled_never_spawns_or_creates_logs(tmp_path: Path, monkeypatch) -> None:
+    import mosaic.runner.local as local_mod
+
+    called = False
+
+    def fail_popen(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("Popen should never be called when pre-cancelled")
+
+    monkeypatch.setattr(local_mod.subprocess, "Popen", fail_popen)
+    ev = threading.Event()
+    ev.set()
+    log_path = tmp_path / "never.log"
+    res = LocalProcessRunner().run(
+        ExecutionRequest(
+            execution_id="exec-precancel",
+            executable=sys.executable,
+            arguments=["-c", "print('nope')"],
+            logs=LogPaths(stdout_log=str(log_path)),
+        ),
+        cancel_event=ev,
+    )
+    assert res.status == ExecutionStatus.CANCELLED
+    assert res.pid is None
+    assert called is False
+    assert not log_path.exists()
+
+
+def test_runner_log_scoping_collision_and_no_clobber(tmp_path: Path, monkeypatch) -> None:
+    ctrl_dir = tmp_path / "ctrl"
+    work_dir = tmp_path / "work"
+    ctrl_dir.mkdir()
+    work_dir.mkdir()
+    sentinel = ctrl_dir / "step.log"
+    sentinel.write_text("do-not-touch", encoding="utf-8")
+
+    monkeypatch.chdir(ctrl_dir)
+    res = LocalProcessRunner().run(
+        ExecutionRequest(
+            execution_id="exec-rel",
+            executable=sys.executable,
+            arguments=["-c", "print('in-work')"],
+            cwd=str(work_dir),
+            logs=LogPaths(stdout_log="step.log"),
+        )
+    )
+    assert res.status == ExecutionStatus.SUCCEEDED
+    assert sentinel.read_text(encoding="utf-8") == "do-not-touch"
+    assert (work_dir / "step.log").read_text(encoding="utf-8").strip() == "in-work"
+
+    # Existing log file is rejected rather than overwritten.
+    res_dup = LocalProcessRunner().run(
+        ExecutionRequest(
+            execution_id="exec-dup",
+            executable=sys.executable,
+            arguments=["-c", "print('x')"],
+            cwd=str(work_dir),
+            logs=LogPaths(stdout_log="step.log"),
+        )
+    )
+    assert res_dup.status == ExecutionStatus.LAUNCH_FAILED
+
+    # Colliding stdout/stderr paths are rejected before launch.
+    res_col = LocalProcessRunner().run(
+        ExecutionRequest(
+            execution_id="exec-col",
+            executable=sys.executable,
+            arguments=["-c", "print('x')"],
+            cwd=str(work_dir),
+            logs=LogPaths(stdout_log="same.log", stderr_log="same.log"),
+        )
+    )
+    assert res_col.status == ExecutionStatus.LAUNCH_FAILED
+
+
+def test_runner_flushed_short_line_visible_while_alive(tmp_path: Path) -> None:
+    log_path = tmp_path / "live.log"
+    ready_file = tmp_path / "ready"
+    script = (
+        "import pathlib, sys, time\n"
+        "print('READY', flush=True)\n"
+        f"pathlib.Path({str(ready_file)!r}).write_text('1')\n"
+        "time.sleep(0.8)\n"
+    )
+    holder: list = []
+
+    def run_bg() -> None:
+        holder.append(
+            LocalProcessRunner().run(
+                ExecutionRequest(
+                    execution_id="exec-live",
+                    executable=sys.executable,
+                    arguments=["-c", script],
+                    logs=LogPaths(stdout_log=str(log_path)),
+                    resources=ResourceLimits(timeout_seconds=10.0),
+                )
+            )
+        )
+
+    t = threading.Thread(target=run_bg)
+    t.start()
+    deadline = time.monotonic() + 3.0
+    while not ready_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert ready_file.exists()
+    # Wait briefly for reader thread to flush to disk while child is still sleeping.
+    seen_live = False
+    check_deadline = time.monotonic() + 0.5
+    while time.monotonic() < check_deadline:
+        if log_path.exists() and "READY" in log_path.read_text(encoding="utf-8"):
+            seen_live = True
+            break
+        time.sleep(0.02)
+    assert seen_live is True
+    assert t.is_alive(), "Expected child to still be sleeping when READY appeared on disk"
+    t.join(timeout=5.0)
+    assert holder[0].status == ExecutionStatus.SUCCEEDED
+
+
+def test_runner_cleanup_on_keyboard_interrupt_and_collector_errors(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import mosaic.runner.local as local_mod
+
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        # 1. KeyboardInterrupt during polling still reaps the child process group.
+        pid_file = tmp_path / "int.pid"
+        real_sleep = time.sleep
+        interrupted = False
+
+        def interrupt_once(secs: float) -> None:
+            nonlocal interrupted
+            if not interrupted and pid_file.exists():
+                interrupted = True
+                raise KeyboardInterrupt("simulated ctrl-c")
+            real_sleep(secs)
+
+        monkeypatch.setattr(local_mod.time, "sleep", interrupt_once)
+        script = (
+            "import pathlib, subprocess, sys, time\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(c.pid))\n"
+            "time.sleep(60)\n"
+        )
+        try:
+            LocalProcessRunner().run(
+                ExecutionRequest(
+                    execution_id="exec-int",
+                    executable=sys.executable,
+                    arguments=["-c", script, str(pid_file)],
+                    resources=ResourceLimits(timeout_seconds=30.0, grace_period_seconds=0.5),
+                )
+            )
+            raise AssertionError("Expected KeyboardInterrupt to propagate")
+        except KeyboardInterrupt:
+            pass
+        assert _wait_pid_gone(int(pid_file.read_text(encoding="utf-8")))
+        assert _pid_alive(unrelated.pid)
+        monkeypatch.setattr(local_mod.time, "sleep", real_sleep)
+
+        # 2. Failed cleanup after exit 0 fails execution and probe.
+        monkeypatch.setattr(local_mod, "_group_alive", lambda _pgid: True)
+        monkeypatch.setattr(local_mod, "terminate_process_group", lambda *a, **kw: False)
+        res_unclean = LocalProcessRunner().run(
+            ExecutionRequest(
+                execution_id="exec-unclean",
+                executable=sys.executable,
+                arguments=["-c", "print('{\"schema_version\":1,\"probe_id\":\"p\",\"status\":\"ok\"}')"],
+                capture_stdout_for_parsing=True,
+            )
+        )
+        assert res_unclean.status == ExecutionStatus.FAILED
+        assert res_unclean.cleaned_up is False
+        probe_res = execute_python_probe(
+            sys.executable, "p", "print('{\"schema_version\":1,\"probe_id\":\"p\",\"status\":\"ok\"}')"
+        )
+        assert probe_res.status == "failed"
+    finally:
+        unrelated.terminate()
+        try:
+            unrelated.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            unrelated.kill()
+            unrelated.wait(timeout=3.0)
+
+
+def test_runner_collector_write_error_fails_execution(tmp_path: Path, monkeypatch) -> None:
+    import mosaic.runner.local as local_mod
+
+    def fail_emit(self, text: str) -> None:
+        if text:
+            raise OSError("Simulated disk full in collector")
+
+    monkeypatch.setattr(local_mod._StreamCollector, "_emit_sanitized", fail_emit)
+    res = LocalProcessRunner().run(
+        ExecutionRequest(
+            execution_id="exec-write-err",
+            executable=sys.executable,
+            arguments=["-c", "print('hello')"],
+        )
+    )
+    assert res.status == ExecutionStatus.FAILED
+    assert "collector error" in (res.error or "")
+
+
+def test_pending_buffer_bounded_without_newlines_or_cr() -> None:
+    san = LineBufferSanitizer(max_pending_chars=4096)
+    chunk = "a" * 4096
+    for _ in range(128):  # 512 KiB with zero newlines
+        san.feed(chunk)
+        assert san.pending_size <= 4096
+    san.feed("progress 50%\r")
+    assert san.pending_size == 0
+
+
+def test_gpu_mask_authority_and_installer_policy() -> None:
+    import pytest
+
+    from mosaic.runner import INSTALLER_ENV_ALLOWLIST
+
+    # Inherited mask is narrower than requested gpu_ids -> ValueError.
+    with pytest.raises(ValueError, match="exceed inherited"):
+        build_subprocess_env(
+            {"HIP_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "0"},
+            gpu_ids=["0", "1"],
+        )
+
+    # env_overrides cannot widen inherited grant.
+    with pytest.raises(ValueError, match="widens inherited"):
+        build_subprocess_env(
+            {"HIP_VISIBLE_DEVICES": "0"},
+            overrides={"HIP_VISIBLE_DEVICES": "0,1"},
+        )
+
+    # Custom allowlist still preserves platform device mask.
+    env_custom = build_subprocess_env(
+        {"HIP_VISIBLE_DEVICES": "0", "SECRET": "no"},
+        allowlist=["PATH"],
+    )
+    assert env_custom["HIP_VISIBLE_DEVICES"] == "0"
+    assert "SECRET" not in env_custom
+
+    # Installer allowlist keeps PIP_* while default workload env blocks them.
+    base = {
+        "PIP_CONFIG_FILE": "/tmp/pip.conf",
+        "PIP_NO_INDEX": "1",
+        "PIP_FIND_LINKS": "/wheels",
+    }
+    wl_env = build_subprocess_env(base)
+    inst_env = build_subprocess_env(base, allowlist=list(INSTALLER_ENV_ALLOWLIST))
+    assert "PIP_NO_INDEX" not in wl_env
+    assert inst_env["PIP_NO_INDEX"] == "1"
+    assert inst_env["PIP_CONFIG_FILE"] == "/tmp/pip.conf"
+    assert inst_env["PIP_FIND_LINKS"] == "/wheels"
+
+
+def test_raw_capture_excluded_and_truncated_or_stdout_error_sanitized() -> None:
+    import json as _json
+
+    marker = "synthetic-raw-marker-999"
+    url = f"https://u:pw@example.invalid/x?token={marker}"
+    res = LocalProcessRunner().run(
+        ExecutionRequest(
+            execution_id="exec-raw",
+            executable=sys.executable,
+            arguments=["-c", f"print({url!r})"],
+            capture_stdout_for_parsing=True,
+        )
+    )
+    assert res.stdout_raw is not None and marker in res.stdout_raw
+    assert marker not in res.model_dump_json()
+    assert marker not in repr(res)
+
+    # Nonzero stdout-only probe error is sanitized.
+    err_probe = execute_python_probe(
+        sys.executable,
+        "err_p",
+        f"import sys; print({url!r}); sys.exit(2)",
+    )
+    assert err_probe.status == "failed"
+    assert marker not in (err_probe.error or "")
+
+    # Truncated valid JSON prefix is rejected instead of parsed as ok.
+    big_valid = _json.dumps({"schema_version": 1, "probe_id": "t", "status": "ok"}) + (" " * 1024)
+    trunc_res = LocalProcessRunner().run(
+        ExecutionRequest(
+            execution_id="exec-trunc",
+            executable=sys.executable,
+            arguments=["-c", f"import sys; sys.stdout.write({big_valid!r})"],
+            capture_stdout_for_parsing=True,
+            resources=ResourceLimits(max_capture_bytes=200),
+        )
+    )
+    assert trunc_res.stdout_truncated is True

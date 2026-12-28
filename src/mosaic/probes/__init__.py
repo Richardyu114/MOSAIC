@@ -15,6 +15,7 @@ from mosaic.runner import (
     ExecutionStatus,
     LocalProcessRunner,
     ResourceLimits,
+    sanitize_text,
 )
 
 
@@ -55,14 +56,22 @@ def _run_via_local_runner(
     )
     res = runner.run(req)
     if res.status == ExecutionStatus.TIMED_OUT:
-        return ProbeCommandOutput(124, res.stdout_raw or "", res.error or "timed out")
+        return ProbeCommandOutput(124, "", res.error or "timed out")
     if res.status == ExecutionStatus.LAUNCH_FAILED:
         return ProbeCommandOutput(127, "", res.error or "launch failed")
-    return ProbeCommandOutput(
-        res.returncode if res.returncode is not None else 1,
-        res.stdout_raw or "",
-        res.stderr_tail,
-    )
+    if res.status == ExecutionStatus.CANCELLED:
+        return ProbeCommandOutput(130, "", res.error or "cancelled")
+    if not res.cleaned_up or res.status == ExecutionStatus.FAILED:
+        rc = res.returncode if (res.returncode is not None and res.returncode != 0) else 1
+        err = res.error or res.stderr_tail or res.stdout_tail
+        return ProbeCommandOutput(rc, "", sanitize_text(err))
+    if res.stdout_truncated:
+        return ProbeCommandOutput(
+            125,
+            "",
+            "Probe output truncated at capture limit; refusing incomplete structured evidence.",
+        )
+    return ProbeCommandOutput(0, res.stdout_raw or "", res.stderr_tail)
 
 
 def execute_python_probe(
@@ -88,7 +97,7 @@ def execute_python_probe(
         out = _run_via_local_runner(cmd, env=env, timeout_seconds=timeout_seconds)
 
     if out.returncode != 0:
-        err = (out.stderr or out.stdout or "").strip() or f"exit code {out.returncode}"
+        err = sanitize_text((out.stderr or out.stdout or "").strip()) or f"exit code {out.returncode}"
         return ProbeResult(
             probe_id=probe_id,
             status="failed",
@@ -101,7 +110,7 @@ def execute_python_probe(
         return ProbeResult(
             probe_id=probe_id,
             status="failed",
-            error=f"Invalid probe JSON output: {exc}",
+            error=sanitize_text(f"Invalid probe JSON output: {exc}"),
         )
 
 

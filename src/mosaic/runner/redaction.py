@@ -6,6 +6,7 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+_LINE_BREAK_RE = re.compile(r"[\r\n]")
 
 
 def sanitize_url(url: str) -> str:
@@ -33,25 +34,62 @@ def sanitize_tail(text: str, limit: int = 2000) -> str:
 
 
 class LineBufferSanitizer:
-    """Incrementally sanitizes streaming text without splitting URLs across chunk boundaries.
+    """Incrementally sanitizes streaming text with bounded pending memory.
 
-    Buffers the trailing incomplete line until a newline arrives or `flush()` is
-    called at EOF, so a URL spanning two read chunks is always sanitized as a unit.
+    Flushes on `\\n` or `\\r`, and caps the unfinished line buffer at
+    `max_pending_chars` so multi-megabyte no-newline output cannot grow memory
+    without bound while still keeping URLs intact across chunk boundaries.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_pending_chars: int = 16384) -> None:
+        self._max_pending_chars = max(1024, max_pending_chars)
         self._pending = ""
+
+    @property
+    def pending_size(self) -> int:
+        return len(self._pending)
 
     def feed(self, chunk: str) -> str:
         if not chunk:
             return ""
         self._pending += chunk
-        last_nl = self._pending.rfind("\n")
-        if last_nl == -1:
-            return ""
-        complete = self._pending[: last_nl + 1]
-        self._pending = self._pending[last_nl + 1 :]
-        return sanitize_text(complete)
+        emitted: list[str] = []
+
+        # Emit everything up to and including the last newline / carriage return.
+        last_break = -1
+        for match in _LINE_BREAK_RE.finditer(self._pending):
+            last_break = match.start()
+        if last_break != -1:
+            complete = self._pending[: last_break + 1]
+            self._pending = self._pending[last_break + 1 :]
+            emitted.append(sanitize_text(complete))
+
+        # Bound any very long unfinished token/line while avoiding splitting an active URL.
+        if len(self._pending) > self._max_pending_chars:
+            cut = self._pending.rfind(" ", 0, self._max_pending_chars)
+            if cut == -1:
+                cut = self._max_pending_chars
+                # If an open URL starts in the trailing window, keep it together unless huge.
+                last_http = max(
+                    self._pending.rfind("https://", 0, cut),
+                    self._pending.rfind("http://", 0, cut),
+                )
+                if last_http > 0:
+                    cut = last_http
+                elif last_http == 0:
+                    # Single gigantic unbroken URL token: sanitize what we have so far
+                    # without leaking query/userinfo by redacting from '?' onward.
+                    q_idx = self._pending.find("?")
+                    if q_idx != -1:
+                        emitted.append(sanitize_url(self._pending[:cut]))
+                        self._pending = "[REDACTED]"
+                        return "".join(emitted)
+                    cut = self._max_pending_chars
+            prefix = self._pending[:cut]
+            self._pending = self._pending[cut:]
+            emitted.append(sanitize_text(prefix))
+
+        return "".join(emitted)
 
     def flush(self) -> str:
         if not self._pending:

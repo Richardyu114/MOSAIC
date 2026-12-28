@@ -74,11 +74,18 @@ def _default_command_runner(cmd: list[str]) -> CommandOutput:
         return CommandOutput(124, "", res.error or f"Command '{cmd[0]}' timed out after 60s")
     if res.status == ExecutionStatus.LAUNCH_FAILED:
         return CommandOutput(127, "", res.error or "launch failed")
-    return CommandOutput(
-        res.returncode if res.returncode is not None else 1,
-        res.stdout_raw or "",
-        res.stderr_tail,
-    )
+    if res.status == ExecutionStatus.CANCELLED:
+        return CommandOutput(130, "", res.error or "cancelled")
+    if not res.cleaned_up or res.status == ExecutionStatus.FAILED:
+        rc = res.returncode if (res.returncode is not None and res.returncode != 0) else 1
+        return CommandOutput(rc, "", res.error or res.stderr_tail or res.stdout_tail)
+    if res.stdout_truncated:
+        return CommandOutput(
+            125,
+            "",
+            "Command output truncated at capture limit; refusing incomplete structured evidence.",
+        )
+    return CommandOutput(0, res.stdout_raw or "", res.stderr_tail)
 
 
 def _default_which(name: str) -> str | None:

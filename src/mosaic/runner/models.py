@@ -54,7 +54,7 @@ class ExecutionResult(BaseModel):
     cleaned_up: bool = True
     stdout_tail: str = ""
     stderr_tail: str = ""
-    stdout_raw: str | None = None
+    stdout_raw: str | None = Field(default=None, exclude=True, repr=False)
     stdout_truncated: bool = False
     stdout_log_path: str | None = None
     stderr_log_path: str | None = None
