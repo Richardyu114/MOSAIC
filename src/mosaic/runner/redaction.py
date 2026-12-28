@@ -8,6 +8,24 @@ from urllib.parse import urlsplit, urlunsplit
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+")
 _LINE_BREAK_RE = re.compile(r"[\r\n]")
 _URL_END_RE = re.compile(r"[\s'\"<>]")
+_SCHEME_PREFIXES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            *(f"https://"[:i] for i in range(1, len("https://"))),
+            *(f"http://"[:i] for i in range(1, len("http://"))),
+        },
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def _trailing_scheme_prefix_len(text: str) -> int:
+    """Return length of the longest proper prefix of `http://` or `https://` at end of `text`."""
+    for prefix in _SCHEME_PREFIXES:
+        if text.endswith(prefix):
+            return len(prefix)
+    return 0
 
 
 def sanitize_url(url: str) -> str:
@@ -93,8 +111,15 @@ class LineBufferSanitizer:
                 if last_http > 0:
                     cut = last_http
                 elif last_http == 0:
-                    # Single overlong URL spanning past max_pending_chars: emit sanitized
-                    # base URL if complete enough and suppress everything until URL delimiter.
+                    end_match = _URL_END_RE.search(self._pending)
+                    if end_match is not None:
+                        # Complete overlong URL is present in this buffer: redact only the
+                        # URL span and immediately reprocess the delimiter and suffix.
+                        emitted.append(sanitize_url(self._pending[: end_match.start()]))
+                        self._pending = self._pending[end_match.start() :]
+                        continue
+                    # Delimiter has not arrived yet: emit redacted base URL and discard
+                    # subsequent chunks until a URL delimiter is seen.
                     sanitized = sanitize_url(self._pending[:cut])
                     if "?" in self._pending[:cut] or "#" in self._pending[:cut]:
                         emitted.append(sanitized + "[REDACTED]")
@@ -103,6 +128,36 @@ class LineBufferSanitizer:
                     self._pending = ""
                     self._in_redacted_url = True
                     continue
+                else:
+                    # Keep any partial `http://` or `https://` scheme prefix across the cut.
+                    scheme_len = _trailing_scheme_prefix_len(self._pending[:cut])
+                    if 0 < scheme_len < cut:
+                        cut -= scheme_len
+
+            # Even when splitting on space, never cut right inside an open URL token
+            # that started before `cut`.
+            if cut > 0:
+                last_http = max(
+                    self._pending.rfind("https://", 0, cut),
+                    self._pending.rfind("http://", 0, cut),
+                )
+                if last_http != -1 and _URL_END_RE.search(self._pending, last_http, cut) is None:
+                    if last_http > 0:
+                        cut = last_http
+                    else:
+                        end_match = _URL_END_RE.search(self._pending)
+                        if end_match is not None:
+                            emitted.append(sanitize_url(self._pending[: end_match.start()]))
+                            self._pending = self._pending[end_match.start() :]
+                            continue
+                        sanitized = sanitize_url(self._pending[: self._max_pending_chars])
+                        if "?" in self._pending[: self._max_pending_chars] or "#" in self._pending[: self._max_pending_chars]:
+                            emitted.append(sanitized + "[REDACTED]")
+                        else:
+                            emitted.append(sanitized)
+                        self._pending = ""
+                        self._in_redacted_url = True
+                        continue
 
             prefix = self._pending[:cut]
             self._pending = self._pending[cut:]

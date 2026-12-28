@@ -750,3 +750,50 @@ def test_explicitly_empty_inherited_mask_is_preserved_and_blocks_launch() -> Non
     )
     assert res.status == ExecutionStatus.LAUNCH_FAILED
     assert res.pid is None
+
+
+def test_sanitizer_systematic_chunk_sizes_and_scheme_split_offsets() -> None:
+    max_pending = 1024
+    secret_pw = "synthetic-pw-xyz"
+    secret_tok = "synthetic-query-tok-xyz"
+
+    # 1. Every possible partial scheme split across the buffer cutoff (1..7 for https://, 1..6 for http://).
+    for scheme in ("https://", "http://"):
+        for pre_len in range(len(scheme) + 1):
+            pad_len = max_pending - pre_len
+            payload = (
+                '{"pad":"'
+                + ("p" * (pad_len - 8))
+                + f'{scheme}user:{secret_pw}@example.invalid/a?token={secret_tok}"'
+                + ',"status":"KEEP_OK"}'
+                + ("z" * (max_pending + 50))
+            )
+            for chunk_size in (13, 256, max_pending, 4096, len(payload)):
+                san = LineBufferSanitizer(max_pending_chars=max_pending)
+                parts: list[str] = []
+                for i in range(0, len(payload), chunk_size):
+                    parts.append(san.feed(payload[i : i + chunk_size]))
+                    assert san.pending_size <= max_pending
+                parts.append(san.flush())
+                out = "".join(parts)
+                assert secret_pw not in out, f"pw leaked for {scheme} pre_len={pre_len} chunk={chunk_size}"
+                assert secret_tok not in out, f"tok leaked for {scheme} pre_len={pre_len} chunk={chunk_size}"
+                assert "KEEP_OK" in out, f"normal text lost for {scheme} pre_len={pre_len} chunk={chunk_size}"
+
+    # 2. Overlong URL followed by space + STATUS=READY in the same read, EOF without newline.
+    overlong_log = (
+        f"https://user:{secret_pw}@example.invalid/pkg?q="
+        + ("a" * 17000)
+        + f"&token={secret_tok} STATUS=READY"
+    )
+    for chunk_size in (7, 64, 512, 4096, 17000, len(overlong_log)):
+        san = LineBufferSanitizer(max_pending_chars=16384)
+        parts = []
+        for i in range(0, len(overlong_log), chunk_size):
+            parts.append(san.feed(overlong_log[i : i + chunk_size]))
+            assert san.pending_size <= 16384
+        parts.append(san.flush())
+        out = "".join(parts)
+        assert secret_pw not in out
+        assert secret_tok not in out
+        assert "STATUS=READY" in out, f"STATUS=READY lost for chunk_size={chunk_size}"
