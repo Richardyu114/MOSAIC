@@ -2,8 +2,10 @@
 
 Uses a local SQLite resource store (`resources.db`) shared across projects within
 the same container allocation. Never holds a SQLite transaction during subprocess
-execution, never allocates partial device sets, never double-bills on duplicate
-release, and quarantines devices whenever cleanup cannot be confirmed.
+execution, keeps stable identities and aliases consistent, enforces compute
+verification eligibility, unwinds failed pre-launch reservations, renews active
+heartbeats, never double-bills terminal events, and quarantines devices whenever
+cleanup cannot be confirmed.
 """
 
 from __future__ import annotations
@@ -51,8 +53,26 @@ class DeviceIdentity(BaseModel):
     allocation_id: str = Field(min_length=1)
     device_id: str = Field(min_length=1)
     runtime_index: str = Field(min_length=1)
+    launch_selector: str | None = None
+    uuid: str | None = None
+    asic_serial: str | None = None
     arch: str | None = None
     id_source: Literal["uuid", "asic_serial"]
+
+    @property
+    def effective_selector(self) -> str:
+        return self.launch_selector if self.launch_selector is not None else self.runtime_index
+
+    def aliases(self) -> list[str]:
+        keys: list[str] = []
+        if self.uuid:
+            keys.append(f"uuid:{self.uuid}")
+        if self.asic_serial:
+            keys.append(f"serial:{self.asic_serial}")
+        if not keys:
+            prefix = "uuid" if self.id_source == "uuid" else "serial"
+            keys.append(f"{prefix}:{self.device_id}")
+        return keys
 
 
 class LeaseRecord(BaseModel):
@@ -70,6 +90,7 @@ class LeaseRecord(BaseModel):
     acquired_epoch: float
     heartbeat_at: str
     heartbeat_epoch: float
+    ttl_seconds: float | None = None
     expires_at_epoch: float | None = None
     released_at: str | None = None
     released_epoch: float | None = None
@@ -81,11 +102,13 @@ def build_device_identities(
     snapshot: RuntimeSnapshot,
     *,
     allocation_id: str | None = None,
+    require_compute: bool = False,
 ) -> list[DeviceIdentity]:
-    """Derive stable, verified device identities from a `RuntimeSnapshot`.
+    """Derive stable, verified device identities and launch selectors from a `RuntimeSnapshot`.
 
-    Refuses unverified visibility, allocation mismatches where the subset cannot
-    be mapped, or inventory entries lacking a stable UUID/ASIC serial.
+    Distinguishes stable identity (`device_id` + `uuid`/`asic_serial` aliases),
+    local ordinal (`runtime_index`), and the launch selector (`launch_selector`)
+    passed to `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES`.
     """
     d = snapshot.devices
     alloc = allocation_id or snapshot.allocation_ref
@@ -102,18 +125,40 @@ def build_device_identities(
             f"Allocation mismatch (assigned={d.assigned} < runtime_visible={d.visible}); "
             "cannot determine which devices belong to this grant."
         )
-    if len(d.inventory_devices) != len(d.runtime_devices):
-        raise LeaseOwnershipError(
-            f"Cannot map runtime devices ({len(d.runtime_devices)}) to management inventory "
-            f"({len(d.inventory_devices)}) unambiguously."
-        )
+
+    must_verify_compute = require_compute or d.gpu_smoke in {"passed", "failed"}
+    if must_verify_compute:
+        if d.gpu_smoke != "passed" or d.verified_count is None or d.verified_count < d.visible:
+            raise LeaseOwnershipError(
+                f"Compute verification failed or incomplete "
+                f"(gpu_smoke={d.gpu_smoke}, verified_count={d.verified_count}, visible={d.visible})."
+            )
+        failed_indices = [
+            str(entry.get("index"))
+            for entry in d.verification_details
+            if isinstance(entry, dict) and entry.get("status") != "passed"
+        ]
+        if failed_indices:
+            raise LeaseOwnershipError(
+                f"Compute verification failed on device indices: {', '.join(failed_indices)}."
+            )
+
     if len(d.visibility_hints) > 1:
         raise LeaseOwnershipError(
             f"Multiple visibility masks set ({', '.join(sorted(d.visibility_hints))}); "
             "refusing ambiguous inventory-to-runtime device mapping."
         )
-    # If a single visibility mask is set, honour it only when it explicitly selects
-    # valid integer indices into inventory_devices (or matches full order).
+
+    inv_by_id: dict[int, dict] = {}
+    for pos, inv in enumerate(d.inventory_devices):
+        mid = inv.get("management_id")
+        if isinstance(mid, int):
+            inv_by_id[mid] = inv
+        elif isinstance(mid, str) and mid.isdigit():
+            inv_by_id[int(mid)] = inv
+        else:
+            inv_by_id[pos] = inv
+
     identities: list[DeviceIdentity] = []
     if d.visibility_hints:
         mask_key, mask_vals = next(iter(d.visibility_hints.items()))
@@ -122,30 +167,39 @@ def build_device_identities(
                 f"Visibility mask {mask_key} length ({len(mask_vals)}) does not match "
                 f"runtime device count ({len(d.runtime_devices)})."
             )
-        mapped_inv = []
-        for tok in mask_vals:
+        mapped_pairs: list[tuple[dict, dict, str]] = []
+        for rt_dev, tok in zip(d.runtime_devices, mask_vals, strict=True):
             if not tok.isdigit():
                 raise LeaseOwnershipError(
                     f"Non-numeric token {tok!r} in {mask_key}; cannot map to inventory unambiguously."
                 )
             idx = int(tok)
-            if idx < 0 or idx >= len(d.inventory_devices):
+            if idx not in inv_by_id:
                 raise LeaseOwnershipError(
-                    f"Visibility mask index {idx} out of range for inventory ({len(d.inventory_devices)})."
+                    f"Visibility mask index {idx} not found in management inventory."
                 )
-            mapped_inv.append(d.inventory_devices[idx])
+            mapped_pairs.append((rt_dev, inv_by_id[idx], tok))
     else:
-        mapped_inv = d.inventory_devices
+        if len(d.inventory_devices) != len(d.runtime_devices):
+            raise LeaseOwnershipError(
+                f"Cannot map runtime devices ({len(d.runtime_devices)}) to management inventory "
+                f"({len(d.inventory_devices)}) unambiguously."
+            )
+        sorted_ids = sorted(inv_by_id.keys())
+        mapped_pairs = [
+            (rt_dev, inv_by_id[mid], str(mid))
+            for rt_dev, mid in zip(d.runtime_devices, sorted_ids, strict=True)
+        ]
 
-    for rt_dev, inv_dev in zip(d.runtime_devices, mapped_inv, strict=True):
+    for rt_dev, inv_dev, selector in mapped_pairs:
         rt_idx = str(rt_dev.get("index"))
-        uuid_val = inv_dev.get("uuid")
-        serial_val = inv_dev.get("asic_serial")
+        uuid_val = str(inv_dev["uuid"]) if inv_dev.get("uuid") else None
+        serial_val = str(inv_dev["asic_serial"]) if inv_dev.get("asic_serial") else None
         if uuid_val:
-            device_id = str(uuid_val)
+            device_id = uuid_val
             id_source: Literal["uuid", "asic_serial"] = "uuid"
         elif serial_val:
-            device_id = str(serial_val)
+            device_id = serial_val
             id_source = "asic_serial"
         else:
             raise LeaseOwnershipError(
@@ -156,6 +210,9 @@ def build_device_identities(
                 allocation_id=alloc,
                 device_id=device_id,
                 runtime_index=rt_idx,
+                launch_selector=selector,
+                uuid=uuid_val,
+                asic_serial=serial_val,
                 arch=rt_dev.get("arch") or inv_dev.get("arch"),
                 id_source=id_source,
             )
@@ -178,6 +235,7 @@ CREATE TABLE IF NOT EXISTS leases (
     acquired_epoch REAL NOT NULL,
     heartbeat_at TEXT NOT NULL,
     heartbeat_epoch REAL NOT NULL,
+    ttl_seconds REAL,
     expires_at_epoch REAL,
     released_at TEXT,
     released_epoch REAL,
@@ -193,10 +251,18 @@ CREATE TABLE IF NOT EXISTS device_locks (
     PRIMARY KEY (allocation_id, device_id),
     FOREIGN KEY (lease_id) REFERENCES leases(lease_id)
 );
+
+CREATE TABLE IF NOT EXISTS device_aliases (
+    allocation_id TEXT NOT NULL,
+    alias_key TEXT NOT NULL,
+    canonical_device_id TEXT NOT NULL,
+    PRIMARY KEY (allocation_id, alias_key)
+);
 """
 
 
 def _row_to_lease(row: sqlite3.Row) -> LeaseRecord:
+    keys = row.keys()
     return LeaseRecord(
         lease_id=row["lease_id"],
         allocation_id=row["allocation_id"],
@@ -211,6 +277,11 @@ def _row_to_lease(row: sqlite3.Row) -> LeaseRecord:
         acquired_epoch=float(row["acquired_epoch"]),
         heartbeat_at=row["heartbeat_at"],
         heartbeat_epoch=float(row["heartbeat_epoch"]),
+        ttl_seconds=(
+            float(row["ttl_seconds"])
+            if "ttl_seconds" in keys and row["ttl_seconds"] is not None
+            else None
+        ),
         expires_at_epoch=(
             float(row["expires_at_epoch"]) if row["expires_at_epoch"] is not None else None
         ),
@@ -234,6 +305,15 @@ class AllocationLeaseStore:
         self._conn.execute("PRAGMA foreign_keys = ON;")
         self._conn.execute("PRAGMA busy_timeout = 5000;")
         self._conn.executescript(LEASE_SCHEMA_SQL)
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(leases)").fetchall()
+        }
+        if "ttl_seconds" not in cols:
+            self._conn.execute("ALTER TABLE leases ADD COLUMN ttl_seconds REAL")
 
     def close(self) -> None:
         self._conn.close()
@@ -266,34 +346,65 @@ class AllocationLeaseStore:
                     f"not '{allocation_id}'."
                 )
 
-        device_ids = [d.device_id for d in devices]
-        if len(set(device_ids)) != len(device_ids):
-            raise ValueError("Duplicate device IDs in lease request.")
-        runtime_indices = [d.runtime_index for d in devices]
         lid = lease_id or f"lease-{uuid.uuid4().hex[:12]}"
-        now = time.time() if now_epoch is None else now_epoch
-        now_iso = _utc_iso(now)
-        expires = (now + ttl_seconds) if ttl_seconds is not None else None
+        runtime_indices = [d.effective_selector for d in devices]
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            placeholders = ",".join("?" for _ in device_ids)
+            # Resolve every device's aliases inside the write transaction so UUID-only,
+            # serial-only, and dual-ID snapshots converge on the same canonical lock key.
+            canonical_ids: list[str] = []
+            all_aliases: list[tuple[str, str]] = []
+            for dev in devices:
+                dev_aliases = dev.aliases()
+                matched_canonical: str | None = None
+                for alias in dev_aliases:
+                    arow = self._conn.execute(
+                        """
+                        SELECT canonical_device_id FROM device_aliases
+                        WHERE allocation_id = ? AND alias_key = ?
+                        """,
+                        (allocation_id, alias),
+                    ).fetchone()
+                    if arow is not None:
+                        cand_canon = str(arow["canonical_device_id"])
+                        if matched_canonical is not None and matched_canonical != cand_canon:
+                            raise LeaseOwnershipError(
+                                f"Conflicting device aliases for {dev_aliases}: "
+                                f"{matched_canonical} vs {cand_canon}"
+                            )
+                        matched_canonical = cand_canon
+                canonical = matched_canonical or dev.device_id
+                canonical_ids.append(canonical)
+                for alias in dev_aliases:
+                    all_aliases.append((alias, canonical))
+
+            if len(set(canonical_ids)) != len(canonical_ids):
+                raise ValueError("Duplicate device identities in lease request.")
+
+            placeholders = ",".join("?" for _ in canonical_ids)
             conflicts = self._conn.execute(
                 f"""
                 SELECT device_id, lease_id, state
                 FROM device_locks
                 WHERE allocation_id = ? AND device_id IN ({placeholders})
                 """,
-                [allocation_id, *device_ids],
+                [allocation_id, *canonical_ids],
             ).fetchall()
             if conflicts:
                 summary = ", ".join(
                     f"{r['device_id']}({r['state']}:{r['lease_id']})" for r in conflicts
                 )
                 raise LeaseConflictError(
-                    f"Cannot acquire full device set [{', '.join(device_ids)}]; "
+                    f"Cannot acquire full device set [{', '.join(canonical_ids)}]; "
                     f"conflicts: {summary}"
                 )
+
+            # Sample timestamp AFTER acquiring SQLite lock and passing conflict checks,
+            # so time queued on SQLite never consumes TTL or GPU budget.
+            now = time.time() if now_epoch is None else now_epoch
+            now_iso = _utc_iso(now)
+            expires = (now + ttl_seconds) if ttl_seconds is not None else None
 
             self._conn.execute(
                 """
@@ -301,9 +412,9 @@ class AllocationLeaseStore:
                     lease_id, allocation_id, project_id, run_id, attempt_id,
                     worker_generation, device_ids_json, runtime_indices_json, state,
                     acquired_at, acquired_epoch, heartbeat_at, heartbeat_epoch,
-                    expires_at_epoch, gpu_seconds
+                    ttl_seconds, expires_at_epoch, gpu_seconds
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0)
                 """,
                 (
                     lid,
@@ -312,23 +423,32 @@ class AllocationLeaseStore:
                     run_id,
                     attempt_id,
                     worker_generation,
-                    json.dumps(device_ids),
+                    json.dumps(canonical_ids),
                     json.dumps(runtime_indices),
                     LeaseState.ACTIVE.value,
                     now_iso,
                     now,
                     now_iso,
                     now,
+                    ttl_seconds,
                     expires,
                 ),
             )
-            for dev_id in device_ids:
+            for dev_id in canonical_ids:
                 self._conn.execute(
                     """
                     INSERT INTO device_locks (allocation_id, device_id, lease_id, state)
                     VALUES (?, ?, ?, ?)
                     """,
                     (allocation_id, dev_id, lid, LeaseState.ACTIVE.value),
+                )
+            for alias_key, canonical in all_aliases:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO device_aliases (allocation_id, alias_key, canonical_device_id)
+                    VALUES (?, ?, ?)
+                    """,
+                    (allocation_id, alias_key, canonical),
                 )
             self._conn.execute("COMMIT")
         except BaseException:
@@ -402,12 +522,10 @@ class AllocationLeaseStore:
         ttl_seconds: float | None = None,
         now_epoch: float | None = None,
     ) -> LeaseRecord:
-        now = time.time() if now_epoch is None else now_epoch
-        now_iso = _utc_iso(now)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._conn.execute(
-                "SELECT state, worker_generation, expires_at_epoch FROM leases WHERE lease_id = ?",
+                "SELECT state, worker_generation, ttl_seconds, expires_at_epoch FROM leases WHERE lease_id = ?",
                 (lease_id,),
             ).fetchone()
             if row is None:
@@ -421,18 +539,25 @@ class AllocationLeaseStore:
                 raise LeaseOwnershipError(
                     f"Cannot heartbeat lease {lease_id} in state {row['state']}."
                 )
-            expires = (
-                now + ttl_seconds
+            now = time.time() if now_epoch is None else now_epoch
+            now_iso = _utc_iso(now)
+            effective_ttl = (
+                ttl_seconds
                 if ttl_seconds is not None
+                else (float(row["ttl_seconds"]) if row["ttl_seconds"] is not None else None)
+            )
+            expires = (
+                now + effective_ttl
+                if effective_ttl is not None
                 else row["expires_at_epoch"]
             )
             self._conn.execute(
                 """
                 UPDATE leases
-                SET heartbeat_at = ?, heartbeat_epoch = ?, expires_at_epoch = ?
+                SET heartbeat_at = ?, heartbeat_epoch = ?, ttl_seconds = ?, expires_at_epoch = ?
                 WHERE lease_id = ?
                 """,
-                (now_iso, now, expires, lease_id),
+                (now_iso, now, effective_ttl, expires, lease_id),
             )
             self._conn.execute("COMMIT")
         except BaseException:
@@ -454,8 +579,6 @@ class AllocationLeaseStore:
         Idempotent for an already-released lease with matching worker_generation:
         never double-counts `gpu_seconds`.
         """
-        now = time.time() if now_epoch is None else now_epoch
-        now_iso = _utc_iso(now)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._conn.execute(
@@ -481,6 +604,8 @@ class AllocationLeaseStore:
                     f"Lease {lease_id} is quarantined; explicit reconciliation is required before release."
                 )
 
+            now = time.time() if now_epoch is None else now_epoch
+            now_iso = _utc_iso(now)
             device_ids = json.loads(row["device_ids_json"])
             held_seconds = max(0.0, now - float(row["acquired_epoch"]))
             gpu_seconds = held_seconds * len(device_ids)
@@ -546,7 +671,16 @@ def run_with_lease(
     ttl_seconds: float | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[ExecutionResult, LeaseRecord]:
-    """Acquire a full GPU lease, execute outside any SQLite transaction, and release/quarantine."""
+    """Acquire a full GPU lease, validate ownership, renew heartbeat, execute, and release."""
+    # Pre-validate run existence and current generation BEFORE acquiring any device lock.
+    if ledger is not None:
+        run = ledger.get_run(run_id)
+        if run.generation != worker_generation:
+            raise LeaseOwnershipError(
+                f"Stale worker_generation for run '{run_id}': "
+                f"ledger has {run.generation}, caller supplied {worker_generation}."
+            )
+
     lease = lease_store.acquire(
         allocation_id=allocation_id,
         project_id=project_id,
@@ -556,30 +690,90 @@ def run_with_lease(
         devices=devices,
         ttl_seconds=ttl_seconds,
     )
-    if ledger is not None:
-        ledger.record_lease_event(
-            run_id=run_id,
-            attempt_id=attempt_id,
-            lease_id=lease.lease_id,
-            allocation_id=allocation_id,
-            event_type="lease_acquired",
-            worker_generation=worker_generation,
-            device_ids=lease.device_ids,
-            gpu_seconds=0.0,
+
+    # Guard ALL pre-launch setup: since dispatch has not begun, release cleanly on failure.
+    try:
+        if ledger is not None:
+            ledger.record_lease_event(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                lease_id=lease.lease_id,
+                allocation_id=allocation_id,
+                event_type="lease_acquired",
+                worker_generation=worker_generation,
+                device_ids=lease.device_ids,
+                gpu_seconds=0.0,
+            )
+
+        scoped_request = request.model_copy(
+            update={
+                "resources": request.resources.model_copy(
+                    update={"gpu_ids": list(lease.runtime_indices)}
+                )
+            }
         )
 
-    scoped_request = request.model_copy(
-        update={
-            "resources": request.resources.model_copy(
-                update={"gpu_ids": list(lease.runtime_indices)}
+        # Revalidate run generation and active lease ownership immediately before launch.
+        if ledger is not None:
+            run_now = ledger.get_run(run_id)
+            if run_now.generation != worker_generation:
+                raise LeaseOwnershipError(
+                    f"Stale worker_generation for run '{run_id}' before launch: "
+                    f"ledger has {run_now.generation}, caller supplied {worker_generation}."
+                )
+        current_lease = lease_store.get_lease(lease.lease_id)
+        if (
+            current_lease.state != LeaseState.ACTIVE
+            or current_lease.worker_generation != worker_generation
+            or current_lease.attempt_id != attempt_id
+        ):
+            raise LeaseOwnershipError(
+                f"Lease {lease.lease_id} is no longer actively owned by attempt '{attempt_id}' "
+                f"(state={current_lease.state.value}, gen={current_lease.worker_generation})."
             )
-        }
-    )
+    except BaseException:
+        # Only release if still ACTIVE (never clear an externally quarantined lease).
+        cur = lease_store.get_lease(lease.lease_id)
+        if cur.state == LeaseState.ACTIVE and cur.worker_generation == worker_generation:
+            lease_store.release(
+                lease.lease_id,
+                worker_generation=worker_generation,
+                cleaned_up=True,
+                reason="pre_launch_setup_failed",
+            )
+        raise
+
+    # Renew heartbeat periodically in a background thread while the live child runs.
+    stop_renew = threading.Event()
+    renew_thread: threading.Thread | None = None
+    if ttl_seconds is not None and ttl_seconds > 0:
+        interval = max(0.02, min(10.0, ttl_seconds / 3.0))
+        db_path = lease_store.db_path
+
+        def _renew_loop() -> None:
+            try:
+                with AllocationLeaseStore(db_path) as hb_store:
+                    while not stop_renew.wait(interval):
+                        try:
+                            hb_store.heartbeat(
+                                lease.lease_id,
+                                worker_generation=worker_generation,
+                            )
+                        except (KeyError, LeaseOwnershipError):
+                            break
+            except Exception:
+                pass
+
+        renew_thread = threading.Thread(target=_renew_loop, daemon=True)
+        renew_thread.start()
 
     result: ExecutionResult | None = None
     try:
         result = runner.run(scoped_request, cancel_event=cancel_event)
     except BaseException as exc:
+        stop_renew.set()
+        if renew_thread is not None:
+            renew_thread.join(timeout=2.0)
         final_lease = lease_store.release(
             lease.lease_id,
             worker_generation=worker_generation,
@@ -599,6 +793,10 @@ def run_with_lease(
                 reason=final_lease.release_reason,
             )
         raise
+    finally:
+        stop_renew.set()
+        if renew_thread is not None:
+            renew_thread.join(timeout=2.0)
 
     reason = (
         result.status.value

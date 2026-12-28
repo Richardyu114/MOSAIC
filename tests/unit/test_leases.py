@@ -306,3 +306,363 @@ def test_run_with_lease_lifecycle_and_quarantine_blocks_reallocation(
                 worker_generation=1,
                 devices=[devs[0]],
             )
+
+
+def test_reordered_mask_binds_child_to_exact_locked_selector(tmp_path: Path) -> None:
+    ws = WorkspaceInfo(path=str(tmp_path), exists=True, writable=True)
+    inv = [
+        {"management_id": 0, "uuid": "u0", "asic_serial": "s0", "arch": "gfx942"},
+        {"management_id": 1, "uuid": "u1", "asic_serial": "s1", "arch": "gfx942"},
+    ]
+    # Project A sees default order -> u0 has launch_selector "0".
+    snap_a = RuntimeSnapshot(
+        allocation_ref="alloc-map",
+        workspace=ws,
+        devices=DeviceInfo(
+            assigned=2,
+            inventory_count=2,
+            inventory_devices=inv,
+            visible=2,
+            visibility_verified=True,
+            runtime_devices=[
+                {"index": 0, "name": "MI325X", "arch": "gfx942"},
+                {"index": 1, "name": "MI325X", "arch": "gfx942"},
+            ],
+        ),
+    )
+    ids_a = build_device_identities(snap_a)
+    assert ids_a[0].device_id == "u0" and ids_a[0].effective_selector == "0"
+
+    # Project B has reversed mask ROCR_VISIBLE_DEVICES=1,0 and reversed inventory list order.
+    snap_b = RuntimeSnapshot(
+        allocation_ref="alloc-map",
+        workspace=ws,
+        devices=DeviceInfo(
+            assigned=2,
+            inventory_count=2,
+            inventory_devices=list(reversed(inv)),
+            visible=2,
+            visibility_verified=True,
+            visibility_hints={"ROCR_VISIBLE_DEVICES": ["1", "0"]},
+            runtime_devices=[
+                {"index": 0, "name": "MI325X", "arch": "gfx942"},
+                {"index": 1, "name": "MI325X", "arch": "gfx942"},
+            ],
+        ),
+    )
+    ids_b = build_device_identities(snap_b)
+    # Local ordinal 0 maps to inventory management_id 1 (u1), with launch_selector "1"!
+    assert ids_b[0].device_id == "u1"
+    assert ids_b[0].runtime_index == "0"
+    assert ids_b[0].effective_selector == "1"
+
+    with AllocationLeaseStore(tmp_path / "resources.db") as store:
+        store.acquire(
+            allocation_id="alloc-map",
+            project_id="proj-a",
+            run_id="r-a",
+            attempt_id="a1",
+            worker_generation=1,
+            devices=[ids_a[0]],  # holds u0
+        )
+        res_b, lease_b = run_with_lease(
+            runner=LocalProcessRunner(base_env={"ROCR_VISIBLE_DEVICES": "1,0"}),
+            lease_store=store,
+            request=ExecutionRequest(
+                execution_id="exec-b",
+                executable=sys.executable,
+                arguments=[
+                    "-c",
+                    "import os; print(f\"{os.environ['ROCR_VISIBLE_DEVICES']}|{os.environ['HIP_VISIBLE_DEVICES']}\")",
+                ],
+                capture_stdout_for_parsing=True,
+            ),
+            allocation_id="alloc-map",
+            project_id="proj-b",
+            run_id="r-b",
+            attempt_id="b1",
+            worker_generation=1,
+            devices=[ids_b[0]],  # acquires u1 with selector "1"
+        )
+        assert res_b.status == ExecutionStatus.SUCCEEDED
+        assert (res_b.stdout_raw or "").strip() == "1|1"
+        assert lease_b.state == LeaseState.RELEASED
+
+
+def test_device_aliases_block_uuid_and_serial_in_both_orders(tmp_path: Path) -> None:
+    db_path = tmp_path / "resources.db"
+    dual = DeviceIdentity(
+        allocation_id="alloc-alias",
+        device_id="u0",
+        runtime_index="0",
+        uuid="u0",
+        asic_serial="s0",
+        id_source="uuid",
+    )
+    serial_only = DeviceIdentity(
+        allocation_id="alloc-alias",
+        device_id="s0",
+        runtime_index="0",
+        uuid=None,
+        asic_serial="s0",
+        id_source="asic_serial",
+    )
+    with AllocationLeaseStore(db_path) as store:
+        # Order 1: dual -> serial_only
+        l1 = store.acquire(
+            allocation_id="alloc-alias",
+            project_id="p1",
+            run_id="r1",
+            attempt_id="a1",
+            worker_generation=1,
+            devices=[dual],
+        )
+        with pytest.raises(LeaseConflictError):
+            store.acquire(
+                allocation_id="alloc-alias",
+                project_id="p2",
+                run_id="r2",
+                attempt_id="a1",
+                worker_generation=1,
+                devices=[serial_only],
+            )
+        store.release(l1.lease_id, worker_generation=1, cleaned_up=True)
+
+        # Order 2: serial_only -> dual
+        l2 = store.acquire(
+            allocation_id="alloc-alias",
+            project_id="p2",
+            run_id="r2",
+            attempt_id="a2",
+            worker_generation=1,
+            devices=[serial_only],
+        )
+        with pytest.raises(LeaseConflictError):
+            store.acquire(
+                allocation_id="alloc-alias",
+                project_id="p1",
+                run_id="r1",
+                attempt_id="a2",
+                worker_generation=1,
+                devices=[dual],
+            )
+        store.release(l2.lease_id, worker_generation=1, cleaned_up=True)
+
+
+def test_build_device_identities_rejects_failed_compute_verification(tmp_path: Path) -> None:
+    ws = WorkspaceInfo(path=str(tmp_path), exists=True, writable=True)
+    snap = RuntimeSnapshot(
+        allocation_ref="alloc-c",
+        workspace=ws,
+        devices=DeviceInfo(
+            assigned=2,
+            inventory_count=2,
+            inventory_devices=[
+                {"management_id": 0, "uuid": "u0", "asic_serial": "s0", "arch": "gfx942"},
+                {"management_id": 1, "uuid": "u1", "asic_serial": "s1", "arch": "gfx942"},
+            ],
+            visible=2,
+            visibility_verified=True,
+            verified_count=1,
+            gpu_smoke="failed",
+            verification_details=[
+                {"index": 0, "status": "passed"},
+                {"index": 1, "status": "failed", "error": "HIP OOM"},
+            ],
+            runtime_devices=[
+                {"index": 0, "name": "MI325X", "arch": "gfx942"},
+                {"index": 1, "name": "MI325X", "arch": "gfx942"},
+            ],
+        ),
+    )
+    with pytest.raises(LeaseOwnershipError, match="Compute verification failed"):
+        build_device_identities(snap)
+
+
+def test_pre_launch_failure_unwinds_lease_and_blocks_stale_generation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    res_db = tmp_path / "resources.db"
+    ledger_db = tmp_path / "mosaic.db"
+    devs = _make_identities("alloc-uw", 1)
+    runner = LocalProcessRunner()
+    marker = tmp_path / "child_ran"
+
+    with AllocationLeaseStore(res_db) as store, RunLedger(ledger_db) as ledger:
+        # 1. Missing run_id fails cleanly without leaving a lock.
+        with pytest.raises(KeyError):
+            run_with_lease(
+                runner=runner,
+                lease_store=store,
+                ledger=ledger,
+                request=ExecutionRequest(
+                    execution_id="e-miss",
+                    executable=sys.executable,
+                    arguments=["-c", f"open({str(marker)!r}, 'w').write('bad')"],
+                ),
+                allocation_id="alloc-uw",
+                project_id="p1",
+                run_id="missing-run",
+                attempt_id="a1",
+                worker_generation=1,
+                devices=devs,
+            )
+        assert store.list_active_leases("alloc-uw") == []
+        assert not marker.exists()
+
+        # 2. Failed ledger write after acquire unwinds reservation cleanly.
+        ledger.create_run("r-uw")
+        real_rec = ledger.record_lease_event
+
+        def fail_first(**kwargs):
+            raise RuntimeError("Simulated ledger write failure")
+
+        monkeypatch.setattr(ledger, "record_lease_event", fail_first)
+        with pytest.raises(RuntimeError, match="Simulated ledger write failure"):
+            run_with_lease(
+                runner=runner,
+                lease_store=store,
+                ledger=ledger,
+                request=ExecutionRequest(
+                    execution_id="e-fail",
+                    executable=sys.executable,
+                    arguments=["-c", f"open({str(marker)!r}, 'w').write('bad')"],
+                ),
+                allocation_id="alloc-uw",
+                project_id="p1",
+                run_id="r-uw",
+                attempt_id="a1",
+                worker_generation=1,
+                devices=devs,
+            )
+        assert store.list_active_leases("alloc-uw") == []
+        assert not marker.exists()
+        monkeypatch.setattr(ledger, "record_lease_event", real_rec)
+
+        # 3. Stale run generation is rejected before acquiring/launching.
+        from mosaic.domain.states import RunState
+
+        ledger.transition_run("r-uw", RunState.RUNNING)
+        ledger.transition_run("r-uw", RunState.RECOVERING)
+        r_gen2 = ledger.transition_run("r-uw", RunState.RUNNING)
+        assert r_gen2.generation == 2
+
+        with pytest.raises(LeaseOwnershipError, match="Stale worker_generation"):
+            run_with_lease(
+                runner=runner,
+                lease_store=store,
+                ledger=ledger,
+                request=ExecutionRequest(
+                    execution_id="e-stale",
+                    executable=sys.executable,
+                    arguments=["-c", f"open({str(marker)!r}, 'w').write('bad')"],
+                ),
+                allocation_id="alloc-uw",
+                project_id="p1",
+                run_id="r-uw",
+                attempt_id="a2",
+                worker_generation=1,
+                devices=devs,
+            )
+        assert not marker.exists()
+        assert store.list_active_leases("alloc-uw") == []
+
+
+def test_ledger_terminal_lease_event_idempotent_and_distinct_leases_sum(tmp_path: Path) -> None:
+    with RunLedger(tmp_path / "mosaic.db") as ledger:
+        ledger.create_run("r-acct")
+        kw = dict(
+            run_id="r-acct",
+            attempt_id="a1",
+            lease_id="lease-1",
+            allocation_id="alloc-1",
+            event_type="lease_released",
+            worker_generation=1,
+            device_ids=["d0"],
+            gpu_seconds=20.0,
+        )
+        ledger.record_lease_event(**kw)
+        # Replaying identical terminal event is idempotent.
+        ledger.record_lease_event(**kw)
+        assert ledger.total_gpu_seconds("r-acct") == pytest.approx(20.0)
+
+        # Conflicting terminal payload is rejected.
+        with pytest.raises(ValueError, match="Conflicting terminal"):
+            ledger.record_lease_event(**{**kw, "gpu_seconds": 99.0})
+
+        # Distinct lease with the same charge IS counted.
+        ledger.record_lease_event(**{**kw, "lease_id": "lease-2"})
+        assert ledger.total_gpu_seconds("r-acct") == pytest.approx(40.0)
+
+
+def test_sqlite_wait_excluded_from_ttl_and_live_heartbeat_renews_deadline(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "resources.db"
+    devs = _make_identities("alloc-hb", 1)
+
+    with AllocationLeaseStore(db_path) as store:
+        # 1. Heartbeat without explicit TTL advances deadline using stored TTL.
+        l1 = store.acquire(
+            allocation_id="alloc-hb",
+            project_id="p1",
+            run_id="r1",
+            attempt_id="a1",
+            worker_generation=1,
+            devices=devs,
+            ttl_seconds=10.0,
+            now_epoch=100.0,
+        )
+        hb = store.heartbeat(l1.lease_id, worker_generation=1, now_epoch=109.0)
+        assert hb.expires_at_epoch == pytest.approx(119.0)
+        assert store.check_stale_leases(now_epoch=111.0) == []
+        store.release(l1.lease_id, worker_generation=1, cleaned_up=True, now_epoch=112.0)
+
+        # 2. Time queued waiting on another SQLite writer lock does not burn TTL.
+        locked = threading.Event()
+
+        def hold_writer_briefly() -> None:
+            holder = sqlite3.connect(str(db_path), isolation_level=None)
+            holder.execute("BEGIN IMMEDIATE")
+            locked.set()
+            time.sleep(0.35)
+            holder.execute("ROLLBACK")
+            holder.close()
+
+        t = threading.Thread(target=hold_writer_briefly)
+        t.start()
+        assert locked.wait(timeout=2.0)
+        l2 = store.acquire(
+            allocation_id="alloc-hb",
+            project_id="p1",
+            run_id="r2",
+            attempt_id="a1",
+            worker_generation=1,
+            devices=devs,
+            ttl_seconds=0.25,
+        )
+        t.join()
+        assert store.check_stale_leases(now_epoch=time.time()) == []
+        store.release(l2.lease_id, worker_generation=1, cleaned_up=True)
+
+        # 3. Live job running longer than TTL stays renewed via background heartbeat thread.
+        res, l3 = run_with_lease(
+            runner=LocalProcessRunner(),
+            lease_store=store,
+            request=ExecutionRequest(
+                execution_id="exec-hb",
+                executable=sys.executable,
+                arguments=["-c", "import time; time.sleep(0.45)"],
+                resources=ResourceLimits(timeout_seconds=5.0),
+            ),
+            allocation_id="alloc-hb",
+            project_id="p1",
+            run_id="r3",
+            attempt_id="a1",
+            worker_generation=1,
+            devices=devs,
+            ttl_seconds=0.15,
+        )
+        assert res.status == ExecutionStatus.SUCCEEDED
+        assert l3.state == LeaseState.RELEASED
+        assert l3.heartbeat_epoch > l3.acquired_epoch

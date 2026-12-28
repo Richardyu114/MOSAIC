@@ -107,6 +107,10 @@ CREATE TABLE IF NOT EXISTS lease_events (
     reason TEXT,
     FOREIGN KEY (run_id) REFERENCES runs(run_id)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lease_terminal_unique
+ON lease_events (allocation_id, lease_id)
+WHERE event_type IN ('lease_released', 'lease_quarantined');
 """
 
 
@@ -516,8 +520,37 @@ class RunLedger:
         reason: str | None = None,
     ) -> None:
         now = _utc_now_iso()
+        is_terminal = event_type in {"lease_released", "lease_quarantined"}
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            if is_terminal:
+                existing = self._conn.execute(
+                    """
+                    SELECT run_id, attempt_id, event_type, worker_generation,
+                           device_ids_json, gpu_seconds
+                    FROM lease_events
+                    WHERE allocation_id = ? AND lease_id = ?
+                      AND event_type IN ('lease_released', 'lease_quarantined')
+                    """,
+                    (allocation_id, lease_id),
+                ).fetchone()
+                if existing is not None:
+                    same = (
+                        existing["run_id"] == run_id
+                        and existing["attempt_id"] == attempt_id
+                        and existing["event_type"] == event_type
+                        and int(existing["worker_generation"]) == worker_generation
+                        and json.loads(existing["device_ids_json"]) == device_ids
+                        and abs(float(existing["gpu_seconds"]) - float(gpu_seconds)) < 1e-9
+                    )
+                    if same:
+                        self._conn.execute("COMMIT")
+                        return
+                    raise ValueError(
+                        f"Conflicting terminal lease event for allocation='{allocation_id}', "
+                        f"lease_id='{lease_id}'."
+                    )
+
             self._conn.execute(
                 """
                 INSERT INTO lease_events (
