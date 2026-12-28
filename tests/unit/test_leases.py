@@ -925,3 +925,81 @@ def test_disjoint_ids_cannot_reuse_protected_selector(
             )
             assert lc.state == LeaseState.ACTIVE
             store.release(lc.lease_id, worker_generation=1, cleaned_up=True)
+
+
+@pytest.mark.parametrize(
+    ("inherited", "gpu_ids", "overrides"),
+    [
+        ({"HIP_VISIBLE_DEVICES": "0"}, [], {"HIP_VISIBLE_DEVICES": "1"}),
+        ({"HIP_VISIBLE_DEVICES": "0"}, [], {"ROCR_VISIBLE_DEVICES": "2,1"}),
+        ({"CUDA_VISIBLE_DEVICES": "1"}, ["1"], {}),
+        ({"CUDA_VISIBLE_DEVICES": ""}, ["1"], {}),
+        ({"GPU_DEVICE_ORDINAL": ""}, ["1"], {}),
+        ({"HIP_VISIBLE_DEVICES": "7,1"}, ["2"], {}),
+    ],
+)
+def test_mask_changes_cannot_expand_an_inherited_grant(
+    inherited: dict[str, str], gpu_ids: list[str], overrides: dict[str, str]
+) -> None:
+    result = LocalProcessRunner(base_env={"ROCR_VISIBLE_DEVICES": "1,2", **inherited}).run(
+        ExecutionRequest(
+            execution_id="mask-conflict",
+            executable=sys.executable,
+            arguments=["-c", "print('unexpected launch')"],
+            resources=ResourceLimits(gpu_ids=gpu_ids),
+            env_overrides=overrides,
+        )
+    )
+    assert result.status == ExecutionStatus.LAUNCH_FAILED
+    assert result.pid is None
+
+
+def test_override_only_compares_composed_selectors_after_all_changes() -> None:
+    from mosaic.runner import build_subprocess_env
+
+    source = {"ROCR_VISIBLE_DEVICES": "1,2", "HIP_VISIBLE_DEVICES": "1"}
+    # The two edits together retain physical selector 2 in either insertion order.
+    for overrides in (
+        {"HIP_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "2"},
+        {"ROCR_VISIBLE_DEVICES": "2", "HIP_VISIBLE_DEVICES": "0"},
+    ):
+        assert build_subprocess_env(source, overrides=overrides) == overrides
+
+    fallback = {"ROCR_VISIBLE_DEVICES": "1,2", "CUDA_VISIBLE_DEVICES": "1"}
+    env = build_subprocess_env(fallback, gpu_ids=["2"])
+    assert env["ROCR_VISIBLE_DEVICES"] == "2"
+    assert env["HIP_VISIBLE_DEVICES"] == "0"
+
+
+@pytest.mark.parametrize("first_source", ["uuid", "asic_serial"])
+def test_restored_dual_identity_after_disjoint_snapshots(
+    tmp_path: Path, first_source: str
+) -> None:
+    uuid = DeviceIdentity(
+        allocation_id="a", device_id="u", runtime_index="0", uuid="u", id_source="uuid"
+    )
+    serial = DeviceIdentity(
+        allocation_id="a", device_id="s", runtime_index="0", asic_serial="s", id_source="asic_serial"
+    )
+    dual = uuid.model_copy(update={"asic_serial": "s"})
+    first, second = (uuid, serial) if first_source == "uuid" else (serial, uuid)
+
+    with AllocationLeaseStore(tmp_path / "resources.db") as store:
+        def acquire(device: DeviceIdentity, attempt: str):
+            return store.acquire(
+                allocation_id="a", project_id="p", run_id="r",
+                attempt_id=attempt, worker_generation=1, devices=[device],
+            )
+
+        old = acquire(first, "old")
+        with pytest.raises(LeaseConflictError):
+            acquire(second, "busy")
+        store.release(old.lease_id, worker_generation=1, cleaned_up=True)
+        retry = acquire(second, "retry")
+        store.release(retry.lease_id, worker_generation=1, cleaned_up=True)
+
+        restored = acquire(dual, "restored")
+        # Stable aliases still block access if a later probe changes its selector.
+        with pytest.raises(LeaseConflictError):
+            acquire(first.model_copy(update={"launch_selector": "1"}), "conflict")
+        store.release(restored.lease_id, worker_generation=1, cleaned_up=True)

@@ -360,33 +360,37 @@ class AllocationLeaseStore:
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            # Resolve every device's aliases inside the write transaction so UUID-only,
-            # serial-only, and dual-ID snapshots converge on the same canonical lock key.
+            # Remember only observed pairs. A lone ID is still protected by
+            # device_locks, but must not become a permanent competing identity
+            # if a later snapshot supplies both IDs after a clean release.
             canonical_ids: list[str] = []
-            all_aliases: list[tuple[str, str]] = []
             for dev in devices:
-                dev_aliases = dev.aliases()
-                matched_canonical: str | None = None
-                for alias in dev_aliases:
-                    arow = self._conn.execute(
-                        """
-                        SELECT canonical_device_id FROM device_aliases
-                        WHERE allocation_id = ? AND alias_key = ?
-                        """,
-                        (allocation_id, alias),
-                    ).fetchone()
-                    if arow is not None:
-                        cand_canon = str(arow["canonical_device_id"])
-                        if matched_canonical is not None and matched_canonical != cand_canon:
-                            raise LeaseOwnershipError(
-                                f"Conflicting device aliases for {dev_aliases}: "
-                                f"{matched_canonical} vs {cand_canon}"
-                            )
-                        matched_canonical = cand_canon
-                canonical = matched_canonical or dev.device_id
+                aliases = dev.aliases()
+                slots = ",".join("?" for _ in aliases)
+                observed_ids = [alias.partition(":")[2] for alias in aliases]
+                matches = self._conn.execute(
+                    f"""
+                    SELECT canonical_device_id FROM device_aliases
+                    WHERE allocation_id = ? AND alias_key IN ({slots})
+                    UNION
+                    SELECT device_id FROM device_locks
+                    WHERE allocation_id = ? AND device_id IN ({slots})
+                    """,
+                    [allocation_id, *aliases, allocation_id, *observed_ids],
+                ).fetchall()
+                if len(matches) > 1:
+                    raise LeaseOwnershipError(f"Conflicting device aliases for {aliases}.")
+                canonical = matches[0]["canonical_device_id"] if matches else dev.device_id
                 canonical_ids.append(canonical)
-                for alias in dev_aliases:
-                    all_aliases.append((alias, canonical))
+                if len(aliases) > 1:
+                    self._conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO device_aliases
+                            (allocation_id, alias_key, canonical_device_id)
+                        VALUES (?, ?, ?)
+                        """,
+                        [(allocation_id, alias, canonical) for alias in aliases],
+                    )
 
             if len(set(canonical_ids)) != len(canonical_ids):
                 raise ValueError("Duplicate device identities in lease request.")
@@ -410,22 +414,8 @@ class AllocationLeaseStore:
                 [allocation_id, *runtime_indices],
             ).fetchall()
             if conflicts or sel_conflicts:
-                # Persist newly observed alias evidence even on a refused acquire so a
-                # subsequent snapshot carrying only the alternate identifier cannot bypass
-                # an ACTIVE or QUARANTINED lock. Zero device_locks, selector_locks, or
-                # leases are written.
-                if all_aliases:
-                    for alias_key, canonical in all_aliases:
-                        self._conn.execute(
-                            """
-                            INSERT OR IGNORE INTO device_aliases (allocation_id, alias_key, canonical_device_id)
-                            VALUES (?, ?, ?)
-                            """,
-                            (allocation_id, alias_key, canonical),
-                        )
-                    self._conn.execute("COMMIT")
-                else:
-                    self._conn.execute("ROLLBACK")
+                # Commit the observed pairs. No leases or locks have been written.
+                self._conn.execute("COMMIT")
                 parts = [
                     f"{r['device_id']}({r['state']}:{r['lease_id']})" for r in conflicts
                 ] + [
@@ -486,14 +476,6 @@ class AllocationLeaseStore:
                     VALUES (?, ?, ?, ?)
                     """,
                     (allocation_id, sel, lid, LeaseState.ACTIVE.value),
-                )
-            for alias_key, canonical in all_aliases:
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO device_aliases (allocation_id, alias_key, canonical_device_id)
-                    VALUES (?, ?, ?)
-                    """,
-                    (allocation_id, alias_key, canonical),
                 )
             self._conn.execute("COMMIT")
         except BaseException:
