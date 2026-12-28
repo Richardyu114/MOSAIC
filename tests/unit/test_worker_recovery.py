@@ -244,7 +244,7 @@ def test_b3_live_lease_blocks_recovery_and_non_runnable_states_rejected(tmp_path
             attempt_id="att-live", worker_generation=1, devices=[dev], ttl_seconds=60.0,
         )
         worker = ForegroundWorker(ledger=ledger, runner=LocalProcessRunner(), lease_store=store)
-        with pytest.raises(LeaseOwnershipError, match="live worker"):
+        with pytest.raises(LeaseOwnershipError, match="active lease"):
             worker.recover_run("run-live", expected_generation=1, project_id="proj-b3")
 
         # STOPPED run rejects run_steps before creating any attempt or marker.
@@ -474,3 +474,119 @@ def test_b3_standalone_cancel_before_launch_and_quarantine_stop(
     finally:
         unrelated.terminate()
         unrelated.wait(timeout=3.0)
+
+
+def test_b3_round2_mask_bypass_missing_project_and_approval_preserved(tmp_path: Path) -> None:
+    ledger_db = tmp_path / "mosaic.db"
+    res_db = tmp_path / "resources.db"
+    marker = tmp_path / "mask_bypass"
+
+    with RunLedger(ledger_db) as ledger, AllocationLeaseStore(res_db) as store:
+        # 1. Mask-only env_overrides without verified lease devices is rejected.
+        ledger.create_run("r-mask")
+        worker = ForegroundWorker(ledger=ledger, runner=LocalProcessRunner(), lease_store=store)
+        with pytest.raises(LeaseOwnershipError, match="device visibility overrides"):
+            worker.run_steps(
+                "r-mask",
+                [
+                    StepSpec(
+                        step_id="s-mask",
+                        request=ExecutionRequest(
+                            execution_id="e-mask",
+                            executable=sys.executable,
+                            arguments=["-c", f"open({str(marker)!r}, 'w').write('bad')"],
+                            env_overrides={"ROCR_VISIBLE_DEVICES": "0", "HIP_VISIBLE_DEVICES": "0"},
+                        ),
+                    )
+                ],
+                allocation_id="alloc-b3",
+                project_id="proj-b3",
+            )
+        assert not marker.exists()
+
+        # 2. Recover with lease_store requires project_id.
+        with pytest.raises(LeaseOwnershipError, match="without project_id"):
+            worker.recover_run("r-mask", expected_generation=1)
+
+        # 3. Recovering AWAIT_APPROVAL preserves AWAIT_APPROVAL (never jumps to RUNNING).
+        ledger.create_run("r-appr")
+        ledger.transition_run("r-appr", RunState.RUNNING)
+        ledger.transition_run("r-appr", RunState.AWAIT_APPROVAL)
+        resumed, _ = worker.recover_run("r-appr", expected_generation=1, project_id="proj-b3")
+        assert resumed.state == RunState.AWAIT_APPROVAL
+        assert resumed.generation == 2
+
+
+def test_b3_round2_abandoned_attempt_and_competing_executor_and_exception_quarantine(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ledger_db = tmp_path / "mosaic.db"
+    res_db = tmp_path / "resources.db"
+    dev = _device()
+
+    with RunLedger(ledger_db) as ledger, AllocationLeaseStore(res_db) as store:
+        # 1. Abandoned running attempt blocks recovery until confirmed, then gets interrupted & retried.
+        ledger.create_run("r-aband")
+        ledger.transition_run("r-aband", RunState.RUNNING)
+        ledger.start_attempt("r-aband", "att-old", "step-1", worker_generation=1)
+        worker = ForegroundWorker(ledger=ledger, runner=LocalProcessRunner(), lease_store=store)
+        with pytest.raises(LeaseOwnershipError, match="unfinished running attempt"):
+            worker.recover_run("r-aband", expected_generation=1, project_id="proj-b3")
+
+        resumed, _ = worker.recover_run(
+            "r-aband", expected_generation=1, project_id="proj-b3", confirm_prior_owner_gone=True
+        )
+        assert resumed.generation == 2
+        assert ledger.list_attempts("r-aband")[0]["status"] == "interrupted"
+
+        out = worker.run_steps(
+            "r-aband",
+            [
+                StepSpec(
+                    step_id="step-1",
+                    request=ExecutionRequest(
+                        execution_id="e-retry", executable=sys.executable, arguments=["-c", "print('ok')"]
+                    ),
+                )
+            ],
+            allocation_id="alloc-b3",
+            project_id="proj-b3",
+        )
+        assert out.run.state == RunState.SUCCEEDED
+        assert [a["status"] for a in ledger.list_attempts("r-aband")] == ["interrupted", "succeeded"]
+
+        # 2. Competing executor with empty step list cannot finalize an owned run.
+        ledger.create_run("r-exec")
+        ledger.transition_run("r-exec", RunState.RUNNING)
+        ledger.acquire_executor("r-exec", executor_id="other-exec", expected_generation=1)
+        with pytest.raises(StaleStateError, match="already owned"):
+            worker.run_steps("r-exec", [], allocation_id="alloc-b3", project_id="proj-b3")
+
+        # 3. Runner exception with quarantined lease preserves RISK_STOP and positive charge.
+        ledger.create_run("r-qexc")
+        runner = LocalProcessRunner()
+
+        def raise_after_lease(req, *, cancel_event=None):
+            raise RuntimeError("boom after lease")
+
+        monkeypatch.setattr(runner, "run", raise_after_lease)
+        w_q = ForegroundWorker(ledger=ledger, runner=runner, lease_store=store)
+        with pytest.raises(RuntimeError, match="boom after lease"):
+            w_q.run_steps(
+                "r-qexc",
+                [
+                    StepSpec(
+                        step_id="s-q",
+                        devices=[dev],
+                        request=ExecutionRequest(
+                            execution_id="e-qexc", executable=sys.executable, arguments=["-c", "pass"]
+                        ),
+                    )
+                ],
+                allocation_id="alloc-b3",
+                project_id="proj-b3",
+            )
+        assert ledger.get_run("r-qexc").state == RunState.STOPPED
+        assert ledger.get_run("r-qexc").stop_reason == StopReason.RISK_STOP
+        assert ledger.list_attempts("r-qexc")[0]["status"] == "quarantined"
+        assert len(store.list_quarantined_leases("alloc-b3")) == 1

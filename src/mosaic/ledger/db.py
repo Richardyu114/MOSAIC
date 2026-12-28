@@ -194,6 +194,8 @@ class RunLedger:
             )
         if "runtime_snapshot_json" not in cols:
             self._conn.execute("ALTER TABLE runs ADD COLUMN runtime_snapshot_json TEXT")
+        if "owner_id" not in cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN owner_id TEXT")
         cr_cols = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(control_requests)").fetchall()
@@ -364,6 +366,17 @@ class RunLedger:
             if not can_transition(current, target):
                 raise ValueError(f"Invalid transition: {current.value} -> {target.value}")
 
+            if target in {RunState.FINALIZING, RunState.SUCCEEDED}:
+                open_att = self._conn.execute(
+                    "SELECT attempt_id FROM attempts WHERE run_id = ? AND status = 'running' LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                if open_att is not None:
+                    raise StaleStateError(
+                        f"Cannot transition {run_id} to {target.value}: "
+                        f"attempt '{open_att['attempt_id']}' is still running."
+                    )
+
             new_phase = phase if phase is not None else row["phase"]
             new_gen = (
                 current_gen + 1
@@ -523,6 +536,9 @@ class RunLedger:
             )
             if cur.rowcount != 1:
                 raise StaleStateError(f"Concurrent claim detected for {run_id}")
+            self._conn.execute(
+                "UPDATE runs SET owner_id = NULL WHERE run_id = ?", (run_id,)
+            )
             self._conn.execute(
                 """
                 INSERT INTO events (run_id, event_type, timestamp, payload_json)
@@ -756,6 +772,116 @@ class RunLedger:
                 ),
             )
             self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def acquire_executor(
+        self,
+        run_id: str,
+        *,
+        executor_id: str,
+        expected_generation: int,
+    ) -> None:
+        """Atomically claim single-executor ownership of a run for the current generation."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT generation, owner_id FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Run not found: {run_id}")
+            if int(row["generation"]) != expected_generation:
+                raise StaleStateError(
+                    f"Stale generation for {run_id}: expected {expected_generation}, got {row['generation']}"
+                )
+            current_owner = row["owner_id"]
+            if current_owner is not None and current_owner != executor_id:
+                raise StaleStateError(
+                    f"Run '{run_id}' is already owned by another active executor."
+                )
+            self._conn.execute(
+                "UPDATE runs SET owner_id = ? WHERE run_id = ? AND generation = ?",
+                (executor_id, run_id, expected_generation),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def release_executor(
+        self,
+        run_id: str,
+        *,
+        executor_id: str,
+        expected_generation: int,
+    ) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                UPDATE runs SET owner_id = NULL
+                WHERE run_id = ? AND generation = ? AND owner_id = ?
+                """,
+                (run_id, expected_generation, executor_id),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def has_running_attempts(self, run_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM attempts WHERE run_id = ? AND status = 'running' LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        return row is not None
+
+    def interrupt_running_attempts(
+        self,
+        run_id: str,
+        *,
+        worker_generation: int,
+        reason: str = "interrupted_before_recovery",
+    ) -> int:
+        """Mark abandoned `running` attempts from prior generations as `interrupted`."""
+        now = _utc_now_iso()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._assert_generation(run_id, worker_generation)
+            cur = self._conn.execute(
+                """
+                UPDATE attempts
+                SET status = 'interrupted', exit_reason = ?, ended_at = ?
+                WHERE run_id = ? AND status = 'running' AND worker_generation < ?
+                """,
+                (reason, now, run_id, worker_generation),
+            )
+            count = int(cur.rowcount)
+            if count > 0:
+                self._conn.execute(
+                    """
+                    INSERT INTO events (run_id, event_type, timestamp, payload_json)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        "attempts_interrupted",
+                        now,
+                        json.dumps(
+                            {
+                                "count": count,
+                                "worker_generation": worker_generation,
+                                "reason": reason,
+                            }
+                        ),
+                    ),
+                )
+            self._conn.execute("COMMIT")
+            return count
         except BaseException:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")
