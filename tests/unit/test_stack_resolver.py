@@ -89,10 +89,20 @@ def test_reuses_existing_environment_without_reinstalling(tmp_path: Path) -> Non
 
 
 def test_offline_rocm_only_with_local_wheels_is_reproducible(tmp_path: Path) -> None:
+    import zipfile
+
     wheel_dir = tmp_path / "wheels"
     wheel_dir.mkdir()
-    (wheel_dir / "torch-2.11.0-cp312-cp312-linux_x86_64.whl").write_text("", encoding="utf-8")
-    (wheel_dir / "sglang-0.5.0-py3-none-any.whl").write_text("", encoding="utf-8")
+    for pkg, ver, tag in (
+        ("torch", "2.11.0", "cp312-cp312-linux_x86_64"),
+        ("sglang", "0.5.0", "py3-none-any"),
+    ):
+        whl_path = wheel_dir / f"{pkg}-{ver}-{tag}.whl"
+        meta = f"{pkg}-{ver}.dist-info"
+        with zipfile.ZipFile(whl_path, "w") as zf:
+            zf.writestr(f"{meta}/WHEEL", f"Wheel-Version: 1.0\nTag: {tag}\n")
+            zf.writestr(f"{meta}/METADATA", f"Metadata-Version: 2.1\nName: {pkg}\nVersion: {ver}\n")
+            zf.writestr(f"{pkg}/__init__.py", "")
 
     scanned = scan_local_wheels(wheel_dir)
     assert "torch" in scanned and "sglang" in scanned

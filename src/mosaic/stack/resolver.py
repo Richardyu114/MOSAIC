@@ -1,7 +1,8 @@
 """Deterministic Stack Resolver for AMD ROCm containers.
 
-Pure read-only planning logic: never installs packages, never modifies
-environments, never starts servers, and produces stable rankings for identical inputs.
+Pure read-only planning logic: applies unified GPU/compute/AMD/model constraints
+across reuse, recipe, and fallback strategies, sanitizes all source references,
+and produces stable rankings for identical inputs.
 """
 
 from __future__ import annotations
@@ -9,9 +10,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from mosaic.domain.workload import WorkloadManifest
+from mosaic.runner.redaction import sanitize_text
 from mosaic.runtime.capabilities import RuntimeSnapshot
 from mosaic.stack.catalog import load_recipes
-from mosaic.stack.compatibility import check_recipe_compatibility
+from mosaic.stack.compatibility import (
+    check_gpu_eligibility,
+    check_is_amd_compatible_torch,
+    check_recipe_compatibility,
+    resolve_dependencies,
+)
 from mosaic.stack.models import (
     EVIDENCE_RANK,
     DependencyAction,
@@ -21,11 +28,14 @@ from mosaic.stack.models import (
     StackPlan,
     VersionLayerRecord,
 )
-from mosaic.stack.sources import normalize_pkg_name, scan_local_wheels
+from mosaic.stack.sources import (
+    WheelArtifact,
+    normalize_pkg_name,
+    scan_local_wheels_detailed,
+)
 
 
 def _strategy_priority(strategy: str) -> int:
-    # Prefer reusing a working existing environment, then matched recipes, then minimal fallback.
     return {"reuse_existing": 3, "recipe_match": 2, "minimal_fallback": 1}.get(strategy, 0)
 
 
@@ -35,7 +45,7 @@ def _check_existing_reuse(
     *,
     model_family: str | None = None,
 ) -> StackCandidate | None:
-    """Emit a `reuse_existing` candidate when the target workload env already has the framework."""
+    """Emit a `reuse_existing` candidate when the target workload env has the framework."""
     fw = workload.serving.framework
     installed_norm = {
         normalize_pkg_name(k): v for k, v in snapshot.base.frameworks.items()
@@ -50,19 +60,14 @@ def _check_existing_reuse(
     ]
     recommendations: list[str] = []
 
-    if snapshot.devices.visibility_verified and snapshot.devices.visible is not None:
-        effective = snapshot.devices.visible
-        if snapshot.devices.assigned is not None:
-            effective = min(effective, snapshot.devices.assigned)
-        if effective < workload.serving.gpu_count:
-            exclusions.append(
-                f"Insufficient confirmed GPUs: target={workload.serving.gpu_count}, effective={effective}."
-            )
-            recommendations.append(
-                f"Request a container allocation with at least {workload.serving.gpu_count} GPUs."
-            )
-    else:
-        unknowns.append("runtime_gpu_visibility_unverified")
+    # Reject non-AMD (e.g., CUDA) PyTorch builds as an AMD ROCm baseline.
+    exclusions.extend(check_is_amd_compatible_torch(snapshot))
+
+    # Apply the same GPU grant & compute-verification rules as recipe/fallback.
+    gpu_excl, gpu_unk, gpu_recs = check_gpu_eligibility(snapshot, workload.serving.gpu_count)
+    exclusions.extend(gpu_excl)
+    unknowns.extend(gpu_unk)
+    recommendations.extend(gpu_recs)
 
     deps: list[DependencyAction] = []
     for pkg in ("torch", fw):
@@ -73,6 +78,7 @@ def _check_existing_reuse(
                     package=pkg,
                     action="reuse",
                     installed_version=installed_norm[norm],
+                    selected_version=installed_norm[norm],
                     source="existing_environment",
                     reason="Reusing pre-installed package as comparison baseline without upgrade.",
                 )
@@ -95,6 +101,7 @@ def _check_existing_reuse(
                     package=opt,
                     action="reuse",
                     installed_version=installed_norm[opt],
+                    selected_version=installed_norm[opt],
                     source="existing_environment",
                     reason="Pre-installed optional library; verify actual loading in Task D.",
                 )
@@ -119,7 +126,7 @@ def _check_existing_reuse(
             "Reuses existing workload environment to preserve an unmodified baseline.",
             "Avoids unnecessary package upgrades or reinstalls.",
         ],
-        exclusion_reasons=exclusions,
+        exclusion_reasons=[sanitize_text(e) for e in exclusions],
         unknown_items=sorted(set(unknowns)),
         dependencies=deps,
         versions=VersionLayerRecord(
@@ -132,7 +139,7 @@ def _check_existing_reuse(
             runtime_loaded={},
         ),
         expected_changes={"host": "none", "container": "none", "workspace": "none"},
-        platform_recommendations=sorted(set(recommendations)),
+        platform_recommendations=sorted({sanitize_text(r) for r in recommendations}),
     )
 
 
@@ -141,78 +148,27 @@ def _synthesize_minimal_fallback(
     workload: WorkloadManifest,
     *,
     offline_mode: bool,
-    local_wheels: dict[str, list[str]],
+    local_wheels_detailed: dict[str, list[WheelArtifact]],
 ) -> StackCandidate:
-    """Build a minimal feasible candidate from model loading constraints when no recipe matches."""
+    """Build a minimal fallback candidate enforcing ALL hard GPU/AMD/offline constraints."""
     fw = workload.serving.framework
-    installed_norm = {
-        normalize_pkg_name(k): v for k, v in snapshot.base.frameworks.items()
-    }
-    exclusions: list[str] = []
-    unknowns: list[str] = ["no_exact_recipe_match", "model_loading_unverified"]
-    recommendations: list[str] = []
-    deps: list[DependencyAction] = []
-
     required = ["torch", fw] if fw != "custom" else ["torch"]
-    for pkg in required:
-        norm = normalize_pkg_name(pkg)
-        if norm in installed_norm:
-            deps.append(
-                DependencyAction(
-                    package=pkg,
-                    action="reuse",
-                    installed_version=installed_norm[norm],
-                    source="existing_environment",
-                    reason="Reusing installed package in minimal fallback plan.",
-                )
-            )
-        elif norm in local_wheels:
-            deps.append(
-                DependencyAction(
-                    package=pkg,
-                    action="install",
-                    available_wheels=local_wheels[norm],
-                    source="local_wheel_dir",
-                    reason="Install from approved offline wheel into managed workspace venv.",
-                )
-            )
-        elif offline_mode:
-            deps.append(
-                DependencyAction(
-                    package=pkg,
-                    action="missing",
-                    source="offline_required",
-                    reason="Missing in environment and absent from offline wheel directory.",
-                )
-            )
-            exclusions.append(f"Offline mode: missing required wheel for '{pkg}'.")
-            recommendations.append(
-                f"Provide an approved offline wheel for '{pkg}' compatible with ROCm {snapshot.base.rocm_version or 'unknown'}."
-            )
-        else:
-            deps.append(
-                DependencyAction(
-                    package=pkg,
-                    action="install",
-                    source="approved_mirror_required",
-                    reason="Requires approved package index or offline wheel.",
-                )
-            )
-            unknowns.append(f"package_source_unverified:{pkg}")
 
-    if snapshot.devices.visibility_verified and snapshot.devices.visible is not None:
-        effective = snapshot.devices.visible
-        if snapshot.devices.assigned is not None:
-            effective = min(effective, snapshot.devices.assigned)
-        if effective < workload.serving.gpu_count:
-            exclusions.append(
-                f"Insufficient confirmed GPUs: target={workload.serving.gpu_count}, effective={effective}."
-            )
-            recommendations.append(
-                f"Request a container allocation with at least {workload.serving.gpu_count} GPUs."
-            )
-    else:
-        unknowns.append("runtime_gpu_visibility_unverified")
+    deps, dep_excl, dep_unk, dep_recs, _ = resolve_dependencies(
+        required,
+        [],
+        snapshot,
+        offline_mode=offline_mode,
+        local_wheels_detailed=local_wheels_detailed,
+    )
+    gpu_excl, gpu_unk, gpu_recs = check_gpu_eligibility(snapshot, workload.serving.gpu_count)
+    amd_excl = check_is_amd_compatible_torch(snapshot)
+
+    exclusions = [*amd_excl, *gpu_excl, *dep_excl]
+    unknowns = sorted(
+        set(["no_exact_recipe_match", "model_loading_unverified", *gpu_unk, *dep_unk])
+    )
+    recommendations = sorted({sanitize_text(r) for r in [*gpu_recs, *dep_recs]})
 
     needs_install = any(d.action == "install" for d in deps)
     status = "excluded" if exclusions else "needs_verification"
@@ -230,8 +186,8 @@ def _synthesize_minimal_fallback(
         rank_reasons=[
             "Synthesized minimal path from workload constraints because no exact recipe matched."
         ],
-        exclusion_reasons=exclusions,
-        unknown_items=sorted(set(unknowns)),
+        exclusion_reasons=[sanitize_text(e) for e in exclusions],
+        unknown_items=unknowns,
         dependencies=deps,
         versions=VersionLayerRecord(
             declared={
@@ -247,7 +203,7 @@ def _synthesize_minimal_fallback(
             "container": "none",
             "workspace": "required" if needs_install else "none",
         },
-        platform_recommendations=sorted(set(recommendations)),
+        platform_recommendations=recommendations,
     )
 
 
@@ -263,8 +219,12 @@ def resolve_stack(
 ) -> StackPlan:
     """Resolve and deterministically rank candidate AMD inference stacks (read-only)."""
     catalog = recipes if recipes is not None else load_recipes(recipes_dir)
-    local_wheels = scan_local_wheels(wheel_dir)
-    warnings: list[str] = []
+    local_wheels_detailed = scan_local_wheels_detailed(
+        wheel_dir,
+        python_version=snapshot.base.workload_python_version,
+        os_name=snapshot.base.os,
+    )
+    warnings: list[str] = [sanitize_text(w) for w in snapshot.warnings]
 
     if offline_mode and wheel_dir is None:
         warnings.append(
@@ -274,7 +234,6 @@ def resolve_stack(
     eligible: list[StackCandidate] = []
     excluded: list[StackCandidate] = []
 
-    # 1. Existing environment reuse candidate (always evaluated first when present).
     reuse_cand = _check_existing_reuse(snapshot, workload, model_family=model_family)
     if reuse_cand is not None:
         if reuse_cand.status == "excluded":
@@ -282,7 +241,6 @@ def resolve_stack(
         else:
             eligible.append(reuse_cand)
 
-    # 2. Local versioned recipe catalog candidates.
     exact_recipe_matched = False
     for recipe in sorted(catalog, key=lambda r: r.recipe_id):
         excl, unknowns, deps, recs = check_recipe_compatibility(
@@ -291,7 +249,7 @@ def resolve_stack(
             workload,
             model_family=model_family,
             offline_mode=offline_mode,
-            local_wheels=local_wheels,
+            local_wheels_detailed=local_wheels_detailed,
         )
         fam = (model_family or "").strip().lower()
         is_exact_family = bool(
@@ -304,7 +262,9 @@ def resolve_stack(
 
         needs_install = any(d.action == "install" for d in deps)
         install_count = sum(1 for d in deps if d.action == "install")
-        rank_reasons = [f"Matched catalog recipe '{recipe.recipe_id}' ({recipe.evidence_level.value})."]
+        rank_reasons = [
+            f"Matched catalog recipe '{recipe.recipe_id}' ({recipe.evidence_level.value})."
+        ]
         if is_exact_family:
             rank_reasons.append(f"Model family '{model_family}' matches recipe scope.")
         if install_count == 0 and not excl:
@@ -324,7 +284,7 @@ def resolve_stack(
         cand = StackCandidate(
             candidate_id=recipe.recipe_id,
             recipe_id=recipe.recipe_id,
-            source=recipe.source,
+            source=sanitize_text(recipe.source),
             strategy="recipe_match",
             framework=recipe.framework,
             precision=workload.serving.precision,
@@ -332,8 +292,8 @@ def resolve_stack(
             evidence_level=recipe.evidence_level,
             status="excluded" if excl else ("needs_verification" if unknowns else "eligible"),
             score=score,
-            rank_reasons=rank_reasons,
-            exclusion_reasons=excl,
+            rank_reasons=[sanitize_text(r) for r in rank_reasons],
+            exclusion_reasons=[sanitize_text(e) for e in excl],
             unknown_items=sorted(set(unknowns)),
             dependencies=deps,
             versions=VersionLayerRecord(
@@ -352,28 +312,25 @@ def resolve_stack(
                 "container": "none",
                 "workspace": "required" if needs_install else "none",
             },
-            platform_recommendations=sorted(set(recs)),
+            platform_recommendations=sorted({sanitize_text(r) for r in recs}),
         )
         if cand.status == "excluded":
             excluded.append(cand)
         else:
             eligible.append(cand)
 
-    # 3. Synthesize a minimal fallback candidate whenever no exact model recipe matched.
     if not exact_recipe_matched and not eligible:
         fallback = _synthesize_minimal_fallback(
             snapshot,
             workload,
             offline_mode=offline_mode,
-            local_wheels=local_wheels,
+            local_wheels_detailed=local_wheels_detailed,
         )
         if fallback.status == "excluded":
             excluded.append(fallback)
         else:
             eligible.append(fallback)
 
-    # Deterministic stable sort: strategy priority first (reuse existing baseline before
-    # recipe installs or fallback), then score, evidence rank, and candidate ID.
     eligible.sort(
         key=lambda c: (
             -_strategy_priority(c.strategy),
@@ -385,19 +342,13 @@ def resolve_stack(
     excluded.sort(key=lambda c: c.candidate_id)
 
     selected_id = eligible[0].candidate_id if eligible else None
-    all_recs = sorted(
-        {
-            rec
-            for c in excluded
-            for rec in c.platform_recommendations
-        }
-    )
+    all_recs = sorted({rec for c in excluded for rec in c.platform_recommendations})
 
     return StackPlan(
         workload_id=workload.id,
         env_fingerprint=snapshot.fingerprint,
         offline_mode=offline_mode,
-        wheel_dir=str(wheel_dir) if wheel_dir is not None else None,
+        wheel_dir=sanitize_text(str(wheel_dir)) if wheel_dir is not None else None,
         selected_candidate_id=selected_id,
         candidates=eligible,
         excluded_candidates=excluded,

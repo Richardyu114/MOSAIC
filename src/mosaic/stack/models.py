@@ -49,6 +49,9 @@ class DependencyAction(BaseModel):
     package: str
     action: Literal["reuse", "install", "evaluate", "missing"]
     installed_version: str | None = None
+    selected_version: str | None = None
+    selected_artifact: str | None = None
+    artifact_sha256: str | None = None
     available_wheels: list[str] = Field(default_factory=list)
     source: str = "unknown"
     reason: str = ""

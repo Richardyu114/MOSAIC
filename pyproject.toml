@@ -29,6 +29,9 @@ mosaic = "mosaic.cli.app:app"
 [tool.hatch.build.targets.wheel]
 packages = ["src/mosaic"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"recipes" = "mosaic/stack/_recipes"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

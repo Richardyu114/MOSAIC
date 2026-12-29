@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from mosaic.runner.redaction import sanitize_text
 from mosaic.runtime.capabilities import RuntimeSnapshot
 from mosaic.stack.models import DependencyAction, EvidenceLevel, StackCandidate, VersionLayerRecord
 
@@ -33,6 +34,7 @@ class StackLock(BaseModel):
     evidence_level: EvidenceLevel
     versions: VersionLayerRecord
     dependencies: list[DependencyAction] = Field(default_factory=list)
+    artifact_digests: dict[str, str] = Field(default_factory=dict)
     unknown_items: list[str] = Field(default_factory=list)
     created_at: str
     digest: str = ""
@@ -56,6 +58,11 @@ def build_stack_lock(
     *,
     created_at: str | None = None,
 ) -> StackLock:
+    artifact_digests = {
+        d.package: d.artifact_sha256
+        for d in sorted(candidate.dependencies, key=lambda x: x.package)
+        if d.artifact_sha256
+    }
     raw = {
         "schema_version": 1,
         "workload_id": workload_id,
@@ -68,11 +75,12 @@ def build_stack_lock(
         "precision": candidate.precision,
         "candidate_id": candidate.candidate_id,
         "recipe_id": candidate.recipe_id,
-        "source": candidate.source,
+        "source": sanitize_text(candidate.source),
         "strategy": candidate.strategy,
         "evidence_level": candidate.evidence_level.value,
         "versions": candidate.versions.model_dump(mode="json"),
         "dependencies": [d.model_dump(mode="json") for d in candidate.dependencies],
+        "artifact_digests": artifact_digests,
         "unknown_items": sorted(candidate.unknown_items),
         "created_at": created_at or datetime.now(timezone.utc).isoformat(),
     }
@@ -112,13 +120,38 @@ def read_stack_lock(lock_path: Path) -> StackLock:
 
 
 def diff_stack_locks(expected: StackLock, actual: StackLock) -> dict[str, Any]:
-    """Compare two stack locks and report exact version, environment, or backend drift."""
+    """Compare two stack locks and report semantic drift (ignoring `created_at` and `digest`)."""
     drift: dict[str, Any] = {}
-    for field in ("rocm_version", "device_arch", "gpu_count", "framework", "precision", "candidate_id"):
+    for field in (
+        "allocation_ref",
+        "env_fingerprint",
+        "rocm_version",
+        "device_arch",
+        "gpu_count",
+        "framework",
+        "precision",
+        "candidate_id",
+        "recipe_id",
+        "source",
+        "strategy",
+        "evidence_level",
+    ):
         ev = getattr(expected, field)
         av = getattr(actual, field)
         if ev != av:
             drift[field] = {"expected": ev, "actual": av}
+
+    if expected.versions.declared != actual.versions.declared:
+        drift["declared"] = {
+            "expected": expected.versions.declared,
+            "actual": actual.versions.declared,
+        }
+
+    if expected.artifact_digests != actual.artifact_digests:
+        drift["artifact_digests"] = {
+            "expected": expected.artifact_digests,
+            "actual": actual.artifact_digests,
+        }
 
     pkg_drift: dict[str, dict[str, str | None]] = {}
     all_pkgs = sorted(set(expected.versions.installed) | set(actual.versions.installed))

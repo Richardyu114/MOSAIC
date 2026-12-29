@@ -556,14 +556,25 @@ def plan(
         assigned_gpus=assigned_gpus,
         workload_python=workload_python,
     )
-    stack_plan = resolve_stack(
-        snapshot,
-        workload,
-        recipes_dir=recipes_dir,
-        model_family=model_family,
-        offline_mode=offline,
-        wheel_dir=wheel_dir,
-    )
+    try:
+        stack_plan = resolve_stack(
+            snapshot,
+            workload,
+            recipes_dir=recipes_dir,
+            model_family=model_family,
+            offline_mode=offline,
+            wheel_dir=wheel_dir,
+        )
+    except FileNotFoundError as exc:
+        _emit_error(str(exc), code="catalog_not_found", json_output=json_output)
+    except (OSError, ValueError, yaml.YAMLError, ValidationError) as exc:
+        from mosaic.runner.redaction import sanitize_text
+
+        _emit_error(
+            sanitize_text(f"Invalid recipe catalog: {exc}"),
+            code="invalid_catalog",
+            json_output=json_output,
+        )
 
     written_lock: str | None = None
     if lock_out is not None and stack_plan.selected_candidate_id is not None:
@@ -594,6 +605,7 @@ def plan(
     if stack_plan.candidates:
         sel = stack_plan.candidates[0]
         table.add_row("Strategy", sel.strategy)
+        table.add_row("Source", sel.source)
         table.add_row("Evidence Level", sel.evidence_level.value)
         table.add_row("Host Changes", sel.expected_changes["host"])
         table.add_row("Container Changes", sel.expected_changes["container"])
@@ -605,6 +617,25 @@ def plan(
     if written_lock:
         table.add_row("Stack Lock", written_lock)
     console.print(table)
+
+    if len(stack_plan.candidates) > 1:
+        rank_table = Table(title="Ranked Candidates")
+        rank_table.add_column("Rank", style="bold")
+        rank_table.add_column("Candidate")
+        rank_table.add_column("Strategy")
+        rank_table.add_column("Status")
+        rank_table.add_column("Source")
+        rank_table.add_column("Reason")
+        for idx, c in enumerate(stack_plan.candidates, 1):
+            rank_table.add_row(
+                str(idx),
+                c.candidate_id,
+                c.strategy,
+                c.status,
+                c.source,
+                c.rank_reasons[0] if c.rank_reasons else "-",
+            )
+        console.print(rank_table)
 
     if stack_plan.excluded_candidates:
         excl_table = Table(title="Excluded Candidates")
