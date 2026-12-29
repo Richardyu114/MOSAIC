@@ -1,0 +1,12 @@
+schema_version: 1
+framework_id: sglang
+package_name: sglang
+supported_arches:
+  - gfx942
+  - gfx950
+default_attention_backend: triton
+optional_libraries:
+  - aiter
+  - triton
+source: https://docs.sglang.io/docs/hardware-platforms/amd_gpu
+evidence_level: documented

@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from mosaic import __version__
+from mosaic.domain.workload import WorkloadManifest
 from mosaic.environments import (
     create_managed_environment,
     export_environment,
@@ -20,6 +21,7 @@ from mosaic.environments import (
 from mosaic.ledger.db import RunLedger
 from mosaic.reports.builder import allocate_export_dir, build_offline_report
 from mosaic.runtime.discovery import discover_runtime
+from mosaic.stack import build_stack_lock, resolve_stack, write_stack_lock
 
 app = typer.Typer(
     name="mosaic",
@@ -503,3 +505,116 @@ def env_export(
         typer.echo(json.dumps({"name": name, "output": str(out_path)}))
     else:
         console.print(f"Exported environment lockfile: [bold]{out_path}[/bold]")
+
+
+@app.command()
+def plan(
+    config: Path = typer.Option(..., "--config", help="Path to WorkloadManifest YAML file."),
+    workspace: Path = typer.Option(Path("."), "--workspace", help="Workspace directory."),
+    workload_python: Path | None = typer.Option(
+        None, "--workload-python", help="Target workload Python interpreter."
+    ),
+    recipes_dir: Path | None = typer.Option(
+        None, "--recipes-dir", help="Optional local recipe catalog directory."
+    ),
+    wheel_dir: Path | None = typer.Option(
+        None, "--wheel-dir", help="Optional approved local offline wheel directory."
+    ),
+    offline: bool = typer.Option(
+        False, "--offline", help="Restrict planning strictly to installed packages and --wheel-dir."
+    ),
+    model_family: str | None = typer.Option(
+        None, "--model-family", help="Optional model family hint (e.g. qwen2, qwen3)."
+    ),
+    no_gpu_probes: bool = typer.Option(
+        False, "--no-gpu-probes", help="Skip GPU probes while building the read-only plan."
+    ),
+    assigned_gpus: int | None = typer.Option(
+        None, "--assigned-gpus", min=0, help="Optional platform-assigned GPU count."
+    ),
+    lock_out: Path | None = typer.Option(
+        None, "--lock-out", help="Optional path to write an immutable mosaic.lock.json (no-clobber)."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON plan to stdout."),
+) -> None:
+    """Resolve and rank candidate AMD inference stacks (read-only; never installs or launches)."""
+    import yaml
+    from pydantic import ValidationError
+
+    if not config.is_file():
+        _emit_error(f"Config file not found: {config}", code="config_not_found", json_output=json_output)
+
+    try:
+        raw = yaml.safe_load(config.read_text(encoding="utf-8"))
+        workload = WorkloadManifest.model_validate(raw)
+    except (OSError, yaml.YAMLError, ValidationError) as exc:
+        _emit_error(f"Invalid workload config: {exc}", code="invalid_config", json_output=json_output)
+
+    snapshot = discover_runtime(
+        workspace_path=workspace,
+        skip_gpu_probes=no_gpu_probes,
+        assigned_gpus=assigned_gpus,
+        workload_python=workload_python,
+    )
+    stack_plan = resolve_stack(
+        snapshot,
+        workload,
+        recipes_dir=recipes_dir,
+        model_family=model_family,
+        offline_mode=offline,
+        wheel_dir=wheel_dir,
+    )
+
+    written_lock: str | None = None
+    if lock_out is not None and stack_plan.selected_candidate_id is not None:
+        selected = next(
+            c for c in stack_plan.candidates if c.candidate_id == stack_plan.selected_candidate_id
+        )
+        lock = build_stack_lock(workload.id, snapshot, selected)
+        try:
+            written_lock = str(write_stack_lock(lock, lock_out))
+        except FileExistsError as exc:
+            _emit_error(str(exc), code="lock_exists", json_output=json_output)
+
+    if json_output:
+        payload = stack_plan.model_dump(mode="json")
+        if written_lock is not None:
+            payload["lock_path"] = written_lock
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    table = Table(title="Deployment Plan (Read-Only)")
+    table.add_column("Field", style="bold")
+    table.add_column("Value")
+    table.add_row("Workload", f"{workload.id} ({workload.serving.framework}, {workload.serving.precision}, GPUs={workload.serving.gpu_count})")
+    table.add_row("ROCm", snapshot.base.rocm_version or "unknown")
+    table.add_row("Arch", ", ".join(snapshot.devices.arch) or "unknown")
+    table.add_row("Offline Mode", str(offline))
+    table.add_row("Selected Candidate", stack_plan.selected_candidate_id or "NONE")
+    if stack_plan.candidates:
+        sel = stack_plan.candidates[0]
+        table.add_row("Strategy", sel.strategy)
+        table.add_row("Evidence Level", sel.evidence_level.value)
+        table.add_row("Host Changes", sel.expected_changes["host"])
+        table.add_row("Container Changes", sel.expected_changes["container"])
+        table.add_row("Workspace Changes", sel.expected_changes["workspace"])
+        dep_str = ", ".join(f"{d.package}:{d.action}" for d in sel.dependencies) or "none"
+        table.add_row("Dependencies", dep_str)
+        if sel.unknown_items:
+            table.add_row("Pending Verification", ", ".join(sel.unknown_items))
+    if written_lock:
+        table.add_row("Stack Lock", written_lock)
+    console.print(table)
+
+    if stack_plan.excluded_candidates:
+        excl_table = Table(title="Excluded Candidates")
+        excl_table.add_column("Candidate", style="bold")
+        excl_table.add_column("Reasons")
+        for c in stack_plan.excluded_candidates:
+            excl_table.add_row(c.candidate_id, "; ".join(c.exclusion_reasons))
+        console.print(excl_table)
+
+    for rec in stack_plan.platform_recommendations:
+        console.print(f"[cyan]Platform recommendation:[/cyan] {rec}")
+    for w in stack_plan.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {w}")

@@ -1,0 +1,33 @@
+schema_version: 1
+recipe_id: sglang-gfx942-qwen-bf16
+source: local_catalog:recipes/models/qwen-mi325x-sglang.yaml
+evidence_level: documented
+framework: sglang
+gpu_arches:
+  - gfx942
+rocm_prefixes:
+  - "6."
+  - "7."
+  - "10."
+python_prefixes:
+  - "3.11"
+  - "3.12"
+model_families:
+  - qwen
+  - qwen2
+  - qwen2.5
+  - qwen3
+precisions:
+  - bf16
+  - fp16
+min_gpus: 1
+required_packages:
+  - torch
+  - sglang
+optional_packages:
+  - triton
+  - aiter
+backend_defaults:
+  attention_backend: triton
+notes:
+  - Documented candidate only; smoke testing and baseline validation occur in Tasks D and E.
