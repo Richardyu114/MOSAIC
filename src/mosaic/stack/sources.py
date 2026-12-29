@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import platform
 import re
-import sys
 import zipfile
 from pathlib import Path
 
+from packaging.markers import Marker
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
 from pydantic import BaseModel, Field
 
 
@@ -36,120 +39,32 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _parse_version_tuple(ver: str) -> tuple[tuple[int, ...], str]:
-    base, _, local = ver.strip().partition("+")
-    nums: list[int] = []
-    for part in re.split(r"[._-]", base):
-        m = re.match(r"^(\d+)", part)
-        if m:
-            nums.append(int(m.group(1)))
-    return tuple(nums), local.lower()
-
-
-def _compare_versions(lhs: str, rhs: str) -> int:
-    lt, _ = _parse_version_tuple(lhs)
-    rt, _ = _parse_version_tuple(rhs)
-    max_len = max(len(lt), len(rt))
-    lp = lt + (0,) * (max_len - len(lt))
-    rp = rt + (0,) * (max_len - len(rt))
-    if lp < rp:
-        return -1
-    if lp > rp:
-        return 1
-    return 0
-
-
 def _spec_satisfied(version: str, spec_clause: str) -> bool:
-    for raw in spec_clause.split(","):
-        part = raw.strip()
-        if not part:
-            continue
-        m = re.match(r"^(===|==|!=|>=|<=|>|<)\s*(.+)$", part)
-        if not m:
-            continue
-        op, target = m.group(1), m.group(2).strip()
-        if op == "===":
-            if version != target:
-                return False
-        elif op == "==":
-            if target.endswith(".*"):
-                if not version.startswith(target[:-1]):
-                    return False
-            elif "+" in target:
-                # Exact local-build pin must match the local suffix verbatim.
-                if version.lower() != target.lower():
-                    return False
-            else:
-                v_base = version.partition("+")[0]
-                if v_base != target and _compare_versions(v_base, target) != 0:
-                    return False
-        elif op == "!=":
-            if version.lower() == target.lower():
-                return False
-        elif op == ">=":
-            if _compare_versions(version, target) < 0:
-                return False
-        elif op == "<=":
-            if _compare_versions(version, target) > 0:
-                return False
-        elif op == ">":
-            if _compare_versions(version, target) <= 0:
-                return False
-        elif op == "<":
-            if _compare_versions(version, target) >= 0:
-                return False
-    return True
+    return SpecifierSet(spec_clause).contains(version, prereleases=True)
 
 
 def _marker_active(
-    marker: str,
-    *,
-    python_version: str | None,
-    os_name: str | None = None,
+    marker: str, *, python_version: str | None, os_name: str | None = None
 ) -> bool:
-    if not marker.strip():
+    if not marker:
         return True
-    if "extra" in marker:
-        return False
-
-    cur_sys_plat = sys.platform
+    env = {"extra": ""}
+    if python_version and python_version != "unknown":
+        env["python_version"] = ".".join(python_version.split(".")[:2])
+        env["python_full_version"] = python_version
     if os_name:
-        low_os = os_name.lower()
-        if "linux" in low_os:
-            cur_sys_plat = "linux"
-        elif "win" in low_os:
-            cur_sys_plat = "win32"
-        elif "darwin" in low_os or "mac" in low_os:
-            cur_sys_plat = "darwin"
-
-    m_plat = re.search(r"""sys_platform\s*(==|!=)\s*['"]([^'"]+)['"]""", marker)
-    if m_plat:
-        op, target = m_plat.group(1), m_plat.group(2).lower()
-        if op == "==" and cur_sys_plat != target:
-            return False
-        if op == "!=" and cur_sys_plat == target:
-            return False
-
-    m_py = re.search(
-        r"""python_version\s*(==|!=|>=|<=|>|<)\s*['"]([^'"]+)['"]""",
-        marker,
-    )
-    if m_py and python_version and python_version != "unknown":
-        op, target = m_py.group(1), m_py.group(2)
-        py_short = ".".join(python_version.split(".")[:2])
-        if not _spec_satisfied(py_short, f"{op}{target}"):
-            return False
-    return True
+        for system in ("linux", "darwin", "win32"):
+            if system in os_name.lower():
+                env["sys_platform"] = system
+                break
+    return Marker(marker).evaluate(env)
 
 
-_REQ_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*([^;]*)?(?:;\s*(.*))?$")
-
-
-def _parse_requirement(req: str) -> tuple[str, str, str] | None:
-    m = _REQ_RE.match(req.strip())
-    if not m:
-        return None
-    return normalize_pkg_name(m.group(1)), (m.group(2) or "").strip(), (m.group(3) or "").strip()
+def _parse_requirement(req: str) -> tuple[str, str, str]:
+    parsed = Requirement(req)
+    if parsed.url or parsed.extras:
+        raise ValueError(f"Direct references and requested extras need explicit resolution: {parsed.name}")
+    return normalize_pkg_name(parsed.name), str(parsed.specifier), str(parsed.marker or "")
 
 
 def _tag_is_compatible(
@@ -346,7 +261,7 @@ def scan_local_wheels_detailed(
     return {
         k: sorted(
             v,
-            key=lambda a: (a.compatible, _parse_version_tuple(a.version)[0], a.filename),
+            key=lambda a: (a.compatible, Version(a.version), a.filename),
             reverse=True,
         )
         for k, v in sorted(found.items())
@@ -411,66 +326,50 @@ def solve_compatible_wheels(
         return {}, []
 
     installed_norm = {normalize_pkg_name(k): v for k, v in installed.items()}
-    queue = [normalize_pkg_name(p) for p in packages_to_install]
-    seen = set(queue)
-    ordered_pkgs = list(queue)
-
-    # Expand transitive dependencies present in `available`.
-    idx = 0
-    while idx < len(queue):
-        pkg = queue[idx]
-        idx += 1
-        for art in available.get(pkg, []):
-            if not art.compatible:
-                continue
-            for raw_req in art.requires_dist:
-                parsed = _parse_requirement(raw_req)
-                if parsed is None:
-                    continue
-                dep_name, _, marker = parsed
-                if not _marker_active(marker, python_version=python_version, os_name=os_name):
-                    continue
-                if dep_name in seen or dep_name in installed_norm:
-                    continue
-                if dep_name in available:
-                    seen.add(dep_name)
-                    queue.append(dep_name)
-                    ordered_pkgs.append(dep_name)
-
-    options: list[list[WheelArtifact]] = []
-    for pkg in ordered_pkgs:
-        compat = [w for w in available.get(pkg, []) if w.compatible]
-        if not compat:
-            all_cands = available.get(pkg, [])
-            if all_cands:
-                reasons = "; ".join(
-                    sorted({w.incompatibility_reason or "incompatible" for w in all_cands})
-                )
-                return None, [f"Incompatible offline wheel(s) for '{pkg}': {reasons}"]
-            return None, [f"Missing offline wheel for '{pkg}'."]
-        options.append(compat)
-
+    roots = tuple(dict.fromkeys(normalize_pkg_name(p) for p in packages_to_install))
     last_errors: list[str] = []
-    chosen: dict[str, WheelArtifact] = {}
 
-    def _dfs(pos: int) -> bool:
+    def search(
+        pending: tuple[str, ...], chosen: dict[str, WheelArtifact]
+    ) -> dict[str, WheelArtifact] | None:
         nonlocal last_errors
-        if pos == len(ordered_pkgs):
-            errs = _check_selection_requirements(
-                chosen, installed_norm, python_version=python_version, os_name=os_name
-            )
-            if not errs:
-                return True
-            last_errors = errs
-            return False
-        pkg = ordered_pkgs[pos]
-        for cand in options[pos]:
-            chosen[pkg] = cand
-            if _dfs(pos + 1):
-                return True
-            del chosen[pkg]
-        return False
+        if not pending:
+            return chosen
+        pkg, rest = pending[0], pending[1:]
+        choices = [a for a in available.get(pkg, []) if a.compatible]
+        if not choices:
+            reasons = sorted({a.incompatibility_reason or "incompatible" for a in available.get(pkg, [])})
+            last_errors = [f"No compatible wheel for {pkg}: {', '.join(reasons) or 'missing'}."]
+            return None
 
-    if _dfs(0):
-        return dict(chosen), []
-    return None, last_errors
+        # Grow only this branch. A discarded version must not contribute packages.
+        for candidate in choices:
+            branch = {**chosen, pkg: candidate}
+            needed = dict.fromkeys(rest)
+            errors = []
+            for art in branch.values():
+                for raw in art.requires_dist:
+                    try:
+                        req = Requirement(raw)
+                        if req.marker and not _marker_active(
+                            str(req.marker), python_version=python_version, os_name=os_name
+                        ):
+                            continue
+                        dep, spec, _ = _parse_requirement(raw)
+                        actual = branch[dep].version if dep in branch else installed_norm.get(dep)
+                        if actual is None:
+                            needed[dep] = None
+                        elif spec and not _spec_satisfied(actual, spec):
+                            errors.append(f"{art.package} requires {dep}{spec}, found {actual}.")
+                    except ValueError:
+                        errors.append(f"Unresolved requirement in {art.filename}.")
+            if errors:
+                last_errors = errors
+                continue
+            solved = search(tuple(needed), branch)
+            if solved is not None:
+                return solved
+        return None
+
+    result = search(roots, {})
+    return result, last_errors if result is None else []

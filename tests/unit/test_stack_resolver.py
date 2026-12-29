@@ -94,7 +94,7 @@ def test_offline_rocm_only_with_local_wheels_is_reproducible(tmp_path: Path) -> 
     wheel_dir = tmp_path / "wheels"
     wheel_dir.mkdir()
     for pkg, ver, tag in (
-        ("torch", "2.11.0", "cp312-cp312-linux_x86_64"),
+        ("torch", "2.11.0", "py3-none-any"),
         ("sglang", "0.5.0", "py3-none-any"),
     ):
         whl_path = wheel_dir / f"{pkg}-{ver}-{tag}.whl"

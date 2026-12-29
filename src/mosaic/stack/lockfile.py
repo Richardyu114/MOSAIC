@@ -12,7 +12,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from mosaic.runner.local import LocalProcessRunner
+from mosaic.runner.models import ExecutionRequest, ExecutionStatus
 from mosaic.runner.redaction import sanitize_text
+from mosaic.stack.sources import normalize_pkg_name
 from mosaic.runtime.capabilities import RuntimeSnapshot
 from mosaic.stack.models import DependencyAction, EvidenceLevel, StackCandidate, VersionLayerRecord
 
@@ -198,15 +201,24 @@ def replay_stack_lock(
         raise FileNotFoundError(f"Approved wheel directory not found: {wdir}")
 
     wheel_paths: list[str] = []
+    expected: dict[str, str] = {}
     for dep in lock.dependencies:
-        if dep.action != "install":
+        if dep.action == "evaluate":
             continue
-        if not dep.selected_artifact or not dep.artifact_sha256:
+        if dep.action != "install":
+            raise ValueError(
+                f"Cannot replay {dep.action} dependency {dep.package!r} into a clean environment. "
+                "Select a managed plan with a complete pinned wheel set."
+            )
+        if not dep.selected_artifact or not dep.artifact_sha256 or not dep.selected_version:
             raise ValueError(
                 f"Lock '{lock_path}' lacks concrete artifact/digest for '{dep.package}'; "
                 "cannot replay offline deterministically."
             )
-        candidate = wdir / dep.selected_artifact
+        candidate = (wdir / dep.selected_artifact).resolve()
+        if candidate.parent != wdir or candidate.name != dep.selected_artifact:
+            raise ValueError("Expected a local artifact in the approved wheel directory.")
+        expected[normalize_pkg_name(dep.package)] = dep.selected_version
         if not candidate.is_file():
             raise FileNotFoundError(
                 f"Required offline wheel missing for '{dep.package}': {candidate}"
@@ -223,26 +235,40 @@ def replay_stack_lock(
             )
         wheel_paths.append(str(candidate))
 
-    env_rec = create_managed_environment(workspace, env_name, with_pip=with_pip)
     if not wheel_paths:
-        return {
-            "status": "passed",
-            "env_name": env_name,
-            "lock_digest": lock.digest,
-            "installed_wheels": [],
-        }
+        raise ValueError("No pinned artifacts available for offline replay.")
 
-    res = install_dependencies(
-        env_rec,
-        wheel_paths,
-        find_links=wdir,
-        no_index=True,
-    )
-    return {
-        "status": "passed" if res.status == "installed" else "failed",
+    env_rec = create_managed_environment(workspace, env_name, with_pip=with_pip)
+    # Only the files verified above may be installed. Check the resulting
+    # inventory against the stack lock, not just the new venv's own inventory.
+    res = install_dependencies(env_rec, wheel_paths, no_index=True, no_deps=True)
+    error = res.error
+    if res.status == "installed":
+        installed = {normalize_pkg_name(k): v for k, v in env_rec.packages.items()}
+        mismatched = [pkg for pkg, v in expected.items() if installed.get(pkg) != v]
+        if mismatched:
+            error = f"Installed versions differ from the stack lock: {sorted(mismatched)}"
+        else:
+            check = LocalProcessRunner().run(ExecutionRequest(
+                execution_id="stack-replay-check",
+                executable=env_rec.python_executable,
+                arguments=["-m", "pip", "--disable-pip-version-check", "check"],
+            ))
+            if check.status != ExecutionStatus.SUCCEEDED or not check.cleaned_up:
+                error = check.error or check.stdout_tail or check.stderr_tail or "pip check failed"
+    result = {
+        "status": "passed" if res.status == "installed" and not error else "failed",
         "env_name": env_name,
         "lock_digest": lock.digest,
         "install_status": res.status,
         "updated_env_lock_digest": res.updated_lock_digest,
-        "error": res.error,
+        "error": sanitize_text(error) if error else None,
     }
+    if result["status"] == "failed":
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=workspace, prefix="replay-failed-",
+            suffix=".json", delete=False,
+        ) as report:
+            json.dump(result, report, ensure_ascii=False)
+            result["diagnostic_path"] = report.name
+    return result

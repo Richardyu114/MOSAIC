@@ -307,7 +307,7 @@ def test_installed_conflict_with_rocm_build(tmp_path):
     assert check.returncode == 1 and "torch>=2.7" in check.stdout
     res = CliRunner().invoke(app, ["plan", "--config", str(CONFIG), "--json", "--offline",
                                    "--workload-python", py, "--no-gpu-probes"])
-    assert json.loads(res.stdout).get("selected_candidate_id") != "reuse-existing-sglang"
+    assert json.loads(res.stdout).get("selected_candidate_id") is None
 
 
 @pytest.mark.parametrize("case", [
@@ -360,3 +360,79 @@ def test_stack_lock_tracks_workload_shape(inputs, tmp_path):
     first = locked()
     w.points[0].concurrency += 1
     assert diff_stack_locks(first, locked())
+
+
+def test_rejected_version_does_not_impose_its_dependencies(inputs, tmp_path):
+    s, w = inputs
+    make_wheel(tmp_path, "torch", "2.6.0")
+    make_wheel(tmp_path, "sglang", "0.5.0", requires="torch==2.6.0")
+    make_wheel(tmp_path, "sglang", "0.6.0", requires="mosaic-helper==1.0.0")
+    make_wheel(tmp_path, "mosaic_helper", "1.0.0", requires="torch==2.5.0")
+    plan = resolve_stack(s, w, offline_mode=True, wheel_dir=tmp_path)
+    assert plan.selected_candidate_id
+    assert {d.package: d.selected_version for d in plan.candidates[0].dependencies
+            if d.action == "install"} == {"torch": "2.6.0", "sglang": "0.5.0"}
+
+
+def test_incompatible_release_operator(inputs, tmp_path):
+    s, w = inputs
+    make_wheel(tmp_path, "torch", "2.6.0")
+    make_wheel(tmp_path, "sglang", "0.5.0", requires="torch~=2.7.0")
+    assert not resolve_stack(s, w, offline_mode=True, wheel_dir=tmp_path).selected_candidate_id
+
+
+def test_mixed_group_cannot_be_reused(inputs):
+    s, w = inputs
+    s.base.frameworks = {"torch": "2.6.0", "sglang": "0.5.0"}
+    s.devices.arch = ["gfx942", "gfx90a"]
+    s.devices.runtime_devices = [
+        {"index": i, "arch": "gfx942" if i == 0 else "gfx90a"} for i in range(8)
+    ]
+    assert not resolve_stack(s, w, offline_mode=True).selected_candidate_id
+
+
+def test_compatible_clean_plan_survives_bad_installation(inputs, tmp_path):
+    s, w = inputs
+    s.base.frameworks = {"torch": "2.6.0+cpu", "sglang": "0.5.0"}
+    make_wheel(tmp_path, "torch", "2.6.0")
+    make_wheel(tmp_path, "sglang", "0.5.0", requires="torch==2.6.0")
+    plan = resolve_stack(s, w, offline_mode=True, wheel_dir=tmp_path)
+    assert plan.selected_candidate_id
+    assert plan.candidates[0].strategy == "recipe_match"
+    assert {d.package for d in plan.candidates[0].dependencies if d.action == "install"} == {
+        "torch", "sglang"
+    }
+
+
+def test_reuse_only_cannot_report_empty_rebuild(inputs, tmp_path):
+    from mosaic.stack import replay_stack_lock, write_stack_lock
+    s, w = inputs
+    s.base.frameworks = {"torch": "2.6.0", "sglang": "0.5.0"}
+    chosen = resolve_stack(s, w, offline_mode=True).candidates[0]
+    path = write_stack_lock(build_stack_lock(w.id, s, chosen), tmp_path / "reuse.lock")
+    with pytest.raises(ValueError, match="reuse"):
+        replay_stack_lock(path, tmp_path, tmp_path / "clean", "copy", with_pip=False)
+    assert not (tmp_path / "clean").exists()
+
+
+def test_clean_replay_matches_selected_versions(inputs, tmp_path, monkeypatch):
+    import os
+    from mosaic.environments import read_lockfile
+    from mosaic.stack import replay_stack_lock, write_stack_lock
+
+    monkeypatch.setenv("PIP_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    s, w = inputs
+    s.base.frameworks = {"torch": "2.6.0"}
+    make_wheel(tmp_path, "torch", "2.6.0")
+    make_wheel(tmp_path, "torch", "2.8.0")
+    make_wheel(tmp_path, "sglang", "0.5.0", requires="torch>=2.6")
+    chosen = resolve_stack(s, w, offline_mode=True, wheel_dir=tmp_path).candidates[0]
+    expected = {d.package: d.selected_version for d in chosen.dependencies if d.selected_version}
+    path = write_stack_lock(build_stack_lock(w.id, s, chosen), tmp_path / "planned.lock")
+    workspace = tmp_path / "new"
+    result = replay_stack_lock(path, tmp_path, workspace, "copy")
+    assert result["status"] == "passed"
+    actual = read_lockfile(workspace / "locks/copy.json").packages
+    assert {pkg: actual.get(pkg) for pkg in expected} == expected

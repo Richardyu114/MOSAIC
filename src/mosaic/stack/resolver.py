@@ -11,6 +11,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from packaging.requirements import Requirement
+
 from mosaic.domain.workload import WorkloadManifest
 from mosaic.probes import execute_python_probe
 from mosaic.runner.redaction import sanitize_text
@@ -68,26 +70,32 @@ def _check_installed_requirements(snapshot: RuntimeSnapshot, target_packages: tu
     if not isinstance(pkgs, dict) or not isinstance(reqs, dict):
         return []
     errors: list[str] = []
-    for pkg in target_packages:
-        norm = normalize_pkg_name(pkg)
+    remaining = [normalize_pkg_name(name) for name in target_packages]
+    visited: set[str] = set()
+    while remaining:
+        norm = remaining.pop()
+        if norm in visited:
+            continue
+        visited.add(norm)
         for raw_req in reqs.get(norm, []):
-            parsed = _parse_requirement(raw_req)
-            if parsed is None:
-                continue
-            dep_name, spec, marker = parsed
-            if not _marker_active(
-                marker,
-                python_version=snapshot.base.workload_python_version,
-                os_name=snapshot.base.os,
-            ):
-                continue
-            actual = pkgs.get(dep_name)
-            if actual is None:
-                errors.append(f"Installed '{norm}' is missing required dependency '{raw_req.strip()}'.")
-            elif spec and not _spec_satisfied(str(actual), spec):
-                errors.append(
-                    f"Installed '{norm}' requires '{dep_name}{spec}', but '{actual}' is installed."
-                )
+            try:
+                requirement = Requirement(raw_req)
+                if requirement.marker and not _marker_active(
+                    str(requirement.marker),
+                    python_version=snapshot.base.workload_python_version,
+                    os_name=snapshot.base.os,
+                ):
+                    continue
+                dep_name, spec, _ = _parse_requirement(raw_req)
+                actual = pkgs.get(dep_name)
+                if actual is None:
+                    errors.append(f"Installed '{norm}' is missing '{dep_name}'.")
+                elif spec and not _spec_satisfied(str(actual), spec):
+                    errors.append(f"Installed '{norm}' requires {dep_name}{spec}, found {actual}.")
+                else:
+                    remaining.append(dep_name)
+            except ValueError:
+                errors.append(f"Could not verify a dependency of '{norm}'.")
     return errors
 
 
@@ -327,6 +335,23 @@ def resolve_stack(
 
     reuse_cand = _check_existing_reuse(snapshot, workload, model_family=effective_family)
     if reuse_cand is not None:
+        # Existing packages still need to satisfy an applicable recipe's hardware
+        # and component requirements. No wheel may fill gaps in a reuse plan.
+        matches = [r for r in catalog if r.framework == workload.serving.framework]
+        reasons: set[str] = set()
+        for recipe in matches:
+            blocked, pending, _, _ = check_recipe_compatibility(
+                recipe, snapshot, workload, model_family=effective_family,
+                offline_mode=True, components=components,
+            )
+            if not blocked:
+                reuse_cand.unknown_items = sorted(set(reuse_cand.unknown_items + pending))
+                break
+            reasons.update(sanitize_text(e) for e in blocked)
+        else:
+            if matches:
+                reuse_cand.exclusion_reasons.extend(sorted(reasons))
+                reuse_cand.status = "excluded"
         reuse_cand.versions.declared["model_revision"] = workload.model.revision
         reuse_cand.versions.declared["workload_digest"] = wl_digest
         if reuse_cand.status == "excluded":
@@ -334,11 +359,16 @@ def resolve_stack(
         else:
             eligible.append(reuse_cand)
 
+    # Recipe and fallback installs target a fresh isolated environment.
+    # The old package inventory is evidence, never an installation input.
+    clean = snapshot.model_copy(update={
+        "base": snapshot.base.model_copy(update={"frameworks": {}}),
+    })
     exact_recipe_matched = False
     for recipe in sorted(catalog, key=lambda r: r.recipe_id):
         excl, unknowns, deps, recs = check_recipe_compatibility(
             recipe,
-            snapshot,
+            clean,
             workload,
             model_family=effective_family,
             offline_mode=offline_mode,
@@ -433,7 +463,7 @@ def resolve_stack(
     # conflict already excluded all recipes for this framework.
     if not exact_recipe_matched and not eligible and not platform_conflict_seen:
         fallback = _synthesize_minimal_fallback(
-            snapshot,
+            clean,
             workload,
             offline_mode=offline_mode,
             local_wheels_detailed=local_wheels_detailed,

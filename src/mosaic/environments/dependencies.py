@@ -58,6 +58,7 @@ def install_dependencies(
     find_links: Path | None = None,
     index_url: str | None = None,
     no_index: bool = False,
+    no_deps: bool = False,
     runner: ProbeRunner | None = None,
     probe_runner: ProbeRunner | None = None,
 ) -> DependencyInstallResult:
@@ -128,6 +129,8 @@ def install_dependencies(
     cmd = [record.python_executable, "-m", "pip", "install"]
     if no_index:
         cmd.append("--no-index")
+    if no_deps:
+        cmd.append("--no-deps")
     if index_url:
         cmd.extend(["--index-url", index_url])
     if find_links is not None:
@@ -177,6 +180,7 @@ def install_dependencies(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "requested_packages": safe_packages,
         "no_index": no_index,
+        "no_deps": no_deps,
         "index_url": safe_index_url,
         "find_links": str(find_links) if find_links is not None else None,
     }
