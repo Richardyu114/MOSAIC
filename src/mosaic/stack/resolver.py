@@ -7,10 +7,12 @@ and produces stable rankings for identical inputs.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
 from mosaic.domain.workload import WorkloadManifest
+from mosaic.probes import execute_python_probe
 from mosaic.runner.redaction import sanitize_text
 from mosaic.runtime.capabilities import RuntimeSnapshot
 from mosaic.stack.catalog import load_component_catalog, load_recipes
@@ -20,6 +22,7 @@ from mosaic.stack.compatibility import (
     check_recipe_compatibility,
     resolve_dependencies,
 )
+from mosaic.stack.sources import _marker_active, _parse_requirement, _spec_satisfied
 from mosaic.stack.models import (
     EVIDENCE_RANK,
     DependencyAction,
@@ -38,6 +41,61 @@ from mosaic.stack.sources import (
 
 def _strategy_priority(strategy: str) -> int:
     return {"reuse_existing": 3, "recipe_match": 2, "minimal_fallback": 1}.get(strategy, 0)
+
+
+def _check_installed_requirements(snapshot: RuntimeSnapshot, target_packages: tuple[str, ...]) -> list[str]:
+    """Read-only check of Requires-Dist conflicts among installed packages in workload Python."""
+    wl_py = snapshot.base.workload_python_executable
+    if not wl_py or wl_py == "unknown" or not Path(wl_py).exists():
+        return []
+    script = (
+        "import importlib.metadata, json; "
+        "pkgs = {}; reqs = {}; "
+        "\nfor d in importlib.metadata.distributions():\n"
+        "    n = (d.metadata.get('Name') or '').lower().replace('_', '-')\n"
+        "    if n:\n"
+        "        pkgs[n] = d.version\n"
+        "        r = d.metadata.get_all('Requires-Dist') or []\n"
+        "        if r: reqs[n] = list(r)\n"
+        "print(json.dumps({'schema_version': 1, 'probe_id': 'req_check', 'status': 'ok', "
+        "'observed': {'pkgs': pkgs, 'reqs': reqs}}))"
+    )
+    res = execute_python_probe(wl_py, "req_check", script)
+    if res.status != "ok":
+        return []
+    pkgs = res.observed.get("pkgs", {})
+    reqs = res.observed.get("reqs", {})
+    if not isinstance(pkgs, dict) or not isinstance(reqs, dict):
+        return []
+    errors: list[str] = []
+    for pkg in target_packages:
+        norm = normalize_pkg_name(pkg)
+        for raw_req in reqs.get(norm, []):
+            parsed = _parse_requirement(raw_req)
+            if parsed is None:
+                continue
+            dep_name, spec, marker = parsed
+            if not _marker_active(
+                marker,
+                python_version=snapshot.base.workload_python_version,
+                os_name=snapshot.base.os,
+            ):
+                continue
+            actual = pkgs.get(dep_name)
+            if actual is None:
+                errors.append(f"Installed '{norm}' is missing required dependency '{raw_req.strip()}'.")
+            elif spec and not _spec_satisfied(str(actual), spec):
+                errors.append(
+                    f"Installed '{norm}' requires '{dep_name}{spec}', but '{actual}' is installed."
+                )
+    return errors
+
+
+def _workload_digest(workload: WorkloadManifest) -> str:
+    canonical = json.dumps(
+        workload.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:16]
 
 
 def _check_existing_reuse(
@@ -61,8 +119,9 @@ def _check_existing_reuse(
     ]
     recommendations: list[str] = []
 
-    # Reject non-AMD (e.g., CUDA) PyTorch builds as an AMD ROCm baseline.
+    # Reject non-AMD (e.g., CUDA/CPU-only) PyTorch builds and broken installed requirements.
     exclusions.extend(check_is_amd_compatible_torch(snapshot))
+    exclusions.extend(_check_installed_requirements(snapshot, ("torch", fw)))
 
     # Apply the same GPU grant & compute-verification rules as recipe/fallback.
     gpu_excl, gpu_unk, gpu_recs = check_gpu_eligibility(snapshot, workload.serving.gpu_count)
@@ -254,6 +313,7 @@ def resolve_stack(
         os_name=snapshot.base.os,
     )
     effective_family, fam_warnings = _infer_model_family(workload, model_family)
+    wl_digest = _workload_digest(workload)
     warnings: list[str] = [sanitize_text(w) for w in [*snapshot.warnings, *fam_warnings]]
 
     if offline_mode and wheel_dir is None:
@@ -268,6 +328,7 @@ def resolve_stack(
     reuse_cand = _check_existing_reuse(snapshot, workload, model_family=effective_family)
     if reuse_cand is not None:
         reuse_cand.versions.declared["model_revision"] = workload.model.revision
+        reuse_cand.versions.declared["workload_digest"] = wl_digest
         if reuse_cand.status == "excluded":
             excluded.append(reuse_cand)
         else:
@@ -349,6 +410,7 @@ def resolve_stack(
                     "precision": workload.serving.precision,
                     "gpu_count": workload.serving.gpu_count,
                     "model_revision": workload.model.revision,
+                    "workload_digest": wl_digest,
                     "required_packages": recipe.required_packages,
                     "backend_defaults": recipe.backend_defaults,
                 },
@@ -377,6 +439,7 @@ def resolve_stack(
             local_wheels_detailed=local_wheels_detailed,
         )
         fallback.versions.declared["model_revision"] = workload.model.revision
+        fallback.versions.declared["workload_digest"] = wl_digest
         if fallback.status == "excluded":
             excluded.append(fallback)
         else:

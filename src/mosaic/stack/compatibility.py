@@ -52,8 +52,7 @@ def check_gpu_eligibility(
         if d.assigned is not None:
             effective = min(effective, d.assigned)
 
-        # When per-device runtime data and required_arches exist, count only MATCHING devices.
-        if required_arches and d.runtime_devices:
+        if dev_arches_present := (required_arches and d.runtime_devices):
             dev_arches = [
                 str(dev.get("arch", "")).split(":")[0]
                 for dev in d.runtime_devices
@@ -72,6 +71,8 @@ def check_gpu_eligibility(
                         f"Request at least {target_gpus} GPUs with architecture {required_arches}."
                     )
                 return exclusions, unknowns, recommendations
+        if required_arches and len({a.split(":")[0] for a in d.arch}) > 1:
+            unknowns.append("mixed_gpu_arch_count_unverified")
 
         if effective < target_gpus:
             exclusions.append(
@@ -153,11 +154,14 @@ def resolve_dependencies(
                 local_wheels_detailed,
                 installed_norm,
                 python_version=snapshot.base.workload_python_version,
+                os_name=snapshot.base.os,
             )
             if solved is not None:
                 selected_wheels = solved
+                emitted_pkgs: set[str] = set()
                 for pkg in to_install:
                     norm = normalize_pkg_name(pkg)
+                    emitted_pkgs.add(norm)
                     chosen = solved[norm]
                     deps.append(
                         DependencyAction(
@@ -171,6 +175,24 @@ def resolve_dependencies(
                             ],
                             source="local_wheel_dir",
                             reason="Not installed; mutually compatible offline wheel selected.",
+                        )
+                    )
+                # Also emit transitive dependencies solved by backtracking.
+                for norm, chosen in sorted(solved.items()):
+                    if norm in emitted_pkgs:
+                        continue
+                    deps.append(
+                        DependencyAction(
+                            package=norm,
+                            action="install",
+                            selected_version=chosen.version,
+                            selected_artifact=chosen.filename,
+                            artifact_sha256=chosen.sha256,
+                            available_wheels=[
+                                w.filename for w in local_wheels_detailed.get(norm, []) if w.compatible
+                            ],
+                            source="local_wheel_dir",
+                            reason="Transitive dependency resolved from local offline wheel set.",
                         )
                     )
             else:
@@ -263,7 +285,7 @@ def check_recipe_compatibility(
             f"workload requires '{workload.serving.precision}'."
         )
 
-    # Intersect recipe gpu_arches with the referenced framework component record if present.
+    # Intersect recipe gpu_arches with referenced framework and REQUIRED library records.
     effective_arches = list(recipe.gpu_arches)
     if components:
         fw_rec = components.get("frameworks", {}).get(recipe.framework)
@@ -279,6 +301,20 @@ def check_recipe_compatibility(
                     f"Framework component '{recipe.framework}' supported_arches {fw_arches} "
                     f"do not overlap recipe gpu_arches {recipe.gpu_arches}."
                 )
+        for req_pkg in recipe.required_packages:
+            lib_rec = components.get("libraries", {}).get(normalize_pkg_name(req_pkg))
+            if isinstance(lib_rec, dict) and lib_rec.get("supported_arches"):
+                lib_arches = [str(a) for a in lib_rec["supported_arches"]]
+                effective_arches = (
+                    [a for a in effective_arches if a in lib_arches]
+                    if effective_arches
+                    else lib_arches
+                )
+                if not effective_arches:
+                    exclusions.append(
+                        f"Required library '{req_pkg}' supported_arches {lib_arches} "
+                        f"do not overlap recipe gpu_arches {recipe.gpu_arches}."
+                    )
 
     arches = [a.split(":")[0] for a in snapshot.devices.arch]
     if effective_arches:

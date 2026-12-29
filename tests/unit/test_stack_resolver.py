@@ -211,3 +211,54 @@ def test_cli_plan_with_example_config_and_lock_out(tmp_path: Path) -> None:
     )
     assert res_dup.exit_code == 1
     assert json.loads(res_dup.stdout)["code"] == "lock_exists"
+
+
+def test_replay_stack_lock_verifies_digests_and_rebuilds_clean_workspaces(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os, zipfile
+
+    from mosaic.environments import verify_environment
+    from mosaic.stack import replay_stack_lock
+
+    monkeypatch.delenv("PIP_CONSTRAINT", raising=False)
+    monkeypatch.setenv("PIP_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setenv("PIP_FIND_LINKS", "")
+    wheel_dir = tmp_path / "wheels"
+    wheel_dir.mkdir()
+    for pkg, ver, body in (("torch", "2.6.0", "V=1\n"), ("sglang", "0.5.0", "V=1\n")):
+        whl = wheel_dir / f"{pkg}-{ver}-py3-none-any.whl"
+        meta = f"{pkg}-{ver}.dist-info"
+        with zipfile.ZipFile(whl, "w") as zf:
+            zf.writestr(f"{meta}/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
+            zf.writestr(f"{meta}/METADATA", f"Metadata-Version: 2.1\nName: {pkg}\nVersion: {ver}\n")
+            zf.writestr(f"{pkg}/__init__.py", body)
+            rec = f"{meta}/RECORD"
+            zf.writestr(rec, "".join(f"{n},,\n" for n in zf.namelist() + [rec]))
+
+    snap = _snapshot(tmp_path, frameworks={})
+    plan = resolve_stack(snap, _workload(), model_family="qwen3", offline_mode=True, wheel_dir=wheel_dir)
+    assert plan.selected_candidate_id is not None
+    lock = build_stack_lock("wl-test", snap, plan.candidates[0])
+    lock_path = write_stack_lock(lock, tmp_path / "mosaic.lock.json")
+
+    # Reconstruct in two clean workspaces.
+    r1 = replay_stack_lock(lock_path, wheel_dir, tmp_path / "ws1", "env1")
+    r2 = replay_stack_lock(lock_path, wheel_dir, tmp_path / "ws2", "env2")
+    assert r1["status"] == "passed", f"r1 failed: {r1.get('error')}"
+    assert r2["status"] == "passed", f"r2 failed: {r2.get('error')}"
+    assert verify_environment(tmp_path / "ws1", "env1")["status"] == "passed"
+    assert verify_environment(tmp_path / "ws2", "env2")["status"] == "passed"
+
+    # Tampered wheel content MUST fail BEFORE creating ws3.
+    torch_whl = wheel_dir / "torch-2.6.0-py3-none-any.whl"
+    with zipfile.ZipFile(torch_whl, "w") as zf:
+        zf.writestr("torch-2.6.0.dist-info/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
+        zf.writestr("torch-2.6.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: torch\nVersion: 2.6.0\n")
+        zf.writestr("torch/__init__.py", "V=999\n")
+
+    ws3 = tmp_path / "ws3"
+    with pytest.raises(ValueError, match="Artifact digest mismatch"):
+        replay_stack_lock(lock_path, wheel_dir, ws3, "env3")
+    assert not ws3.exists()

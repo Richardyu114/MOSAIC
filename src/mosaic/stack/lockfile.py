@@ -174,3 +174,75 @@ def diff_stack_locks(expected: StackLock, actual: StackLock) -> dict[str, Any]:
         drift["runtime_loaded"] = backend_drift
 
     return drift
+
+
+def replay_stack_lock(
+    lock_path: Path,
+    wheel_dir: Path,
+    workspace: Path,
+    env_name: str,
+    *,
+    with_pip: bool = True,
+) -> dict[str, Any]:
+    """Verify a StackLock and reconstruct an offline managed environment from exact pinned wheels.
+
+    Validates the lockfile SHA256 digest and every required artifact's SHA256
+    BEFORE creating the managed environment. Returns a structured result dict
+    preserving failure diagnostics without overwriting the original lockfile.
+    """
+    from mosaic.environments import create_managed_environment, install_dependencies
+
+    lock = read_stack_lock(lock_path)
+    wdir = Path(wheel_dir).resolve()
+    if not wdir.is_dir():
+        raise FileNotFoundError(f"Approved wheel directory not found: {wdir}")
+
+    wheel_paths: list[str] = []
+    for dep in lock.dependencies:
+        if dep.action != "install":
+            continue
+        if not dep.selected_artifact or not dep.artifact_sha256:
+            raise ValueError(
+                f"Lock '{lock_path}' lacks concrete artifact/digest for '{dep.package}'; "
+                "cannot replay offline deterministically."
+            )
+        candidate = wdir / dep.selected_artifact
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                f"Required offline wheel missing for '{dep.package}': {candidate}"
+            )
+        h = hashlib.sha256()
+        with candidate.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        actual_sha = h.hexdigest()
+        if actual_sha != dep.artifact_sha256:
+            raise ValueError(
+                f"Artifact digest mismatch for '{candidate.name}': "
+                f"expected={dep.artifact_sha256}, actual={actual_sha}."
+            )
+        wheel_paths.append(str(candidate))
+
+    env_rec = create_managed_environment(workspace, env_name, with_pip=with_pip)
+    if not wheel_paths:
+        return {
+            "status": "passed",
+            "env_name": env_name,
+            "lock_digest": lock.digest,
+            "installed_wheels": [],
+        }
+
+    res = install_dependencies(
+        env_rec,
+        wheel_paths,
+        find_links=wdir,
+        no_index=True,
+    )
+    return {
+        "status": "passed" if res.status == "installed" else "failed",
+        "env_name": env_name,
+        "lock_digest": lock.digest,
+        "install_status": res.status,
+        "updated_env_lock_digest": res.updated_lock_digest,
+        "error": res.error,
+    }

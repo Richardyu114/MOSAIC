@@ -1,9 +1,11 @@
-"""Offline local wheel source scanner with metadata, ABI, version-range, marker, and solver checks."""
+"""Offline local wheel source scanner with metadata, ABI, machine, Requires-Python, markers, and transitive solver."""
 
 from __future__ import annotations
 
 import hashlib
+import platform
 import re
+import sys
 import zipfile
 from pathlib import Path
 
@@ -20,6 +22,7 @@ class WheelArtifact(BaseModel):
     version: str
     sha256: str
     tags: list[str] = Field(default_factory=list)
+    requires_python: str | None = None
     requires_dist: list[str] = Field(default_factory=list)
     compatible: bool = True
     incompatibility_reason: str | None = None
@@ -34,7 +37,6 @@ def _sha256_file(path: Path) -> str:
 
 
 def _parse_version_tuple(ver: str) -> tuple[tuple[int, ...], str]:
-    """Parse a version string into a sortable numeric tuple + local tag (e.g., 2.10.0 > 2.9.0)."""
     base, _, local = ver.strip().partition("+")
     nums: list[int] = []
     for part in re.split(r"[._-]", base):
@@ -58,23 +60,31 @@ def _compare_versions(lhs: str, rhs: str) -> int:
 
 
 def _spec_satisfied(version: str, spec_clause: str) -> bool:
-    """Evaluate a comma-separated PEP 440 specifier clause (==, !=, >=, <=, >, <)."""
     for raw in spec_clause.split(","):
         part = raw.strip()
         if not part:
             continue
-        m = re.match(r"^(==|!=|>=|<=|>|<)\s*(.+)$", part)
+        m = re.match(r"^(===|==|!=|>=|<=|>|<)\s*(.+)$", part)
         if not m:
             continue
         op, target = m.group(1), m.group(2).strip()
-        if op == "==":
+        if op == "===":
+            if version != target:
+                return False
+        elif op == "==":
             if target.endswith(".*"):
                 if not version.startswith(target[:-1]):
                     return False
-            elif version != target and _compare_versions(version, target) != 0:
-                return False
+            elif "+" in target:
+                # Exact local-build pin must match the local suffix verbatim.
+                if version.lower() != target.lower():
+                    return False
+            else:
+                v_base = version.partition("+")[0]
+                if v_base != target and _compare_versions(v_base, target) != 0:
+                    return False
         elif op == "!=":
-            if version == target:
+            if version.lower() == target.lower():
                 return False
         elif op == ">=":
             if _compare_versions(version, target) < 0:
@@ -91,23 +101,45 @@ def _spec_satisfied(version: str, spec_clause: str) -> bool:
     return True
 
 
-def _marker_active(marker: str, *, python_version: str | None) -> bool:
-    """Evaluate simple `python_version` environment markers (e.g., `python_version >= "3.9"`)."""
+def _marker_active(
+    marker: str,
+    *,
+    python_version: str | None,
+    os_name: str | None = None,
+) -> bool:
     if not marker.strip():
         return True
     if "extra" in marker:
         return False
-    if not python_version or python_version == "unknown":
-        return True
-    m = re.search(
+
+    cur_sys_plat = sys.platform
+    if os_name:
+        low_os = os_name.lower()
+        if "linux" in low_os:
+            cur_sys_plat = "linux"
+        elif "win" in low_os:
+            cur_sys_plat = "win32"
+        elif "darwin" in low_os or "mac" in low_os:
+            cur_sys_plat = "darwin"
+
+    m_plat = re.search(r"""sys_platform\s*(==|!=)\s*['"]([^'"]+)['"]""", marker)
+    if m_plat:
+        op, target = m_plat.group(1), m_plat.group(2).lower()
+        if op == "==" and cur_sys_plat != target:
+            return False
+        if op == "!=" and cur_sys_plat == target:
+            return False
+
+    m_py = re.search(
         r"""python_version\s*(==|!=|>=|<=|>|<)\s*['"]([^'"]+)['"]""",
         marker,
     )
-    if not m:
-        return True
-    op, target = m.group(1), m.group(2)
-    py_short = ".".join(python_version.split(".")[:2])
-    return _spec_satisfied(py_short, f"{op}{target}")
+    if m_py and python_version and python_version != "unknown":
+        op, target = m_py.group(1), m_py.group(2)
+        py_short = ".".join(python_version.split(".")[:2])
+        if not _spec_satisfied(py_short, f"{op}{target}"):
+            return False
+    return True
 
 
 _REQ_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*([^;]*)?(?:;\s*(.*))?$")
@@ -120,7 +152,13 @@ def _parse_requirement(req: str) -> tuple[str, str, str] | None:
     return normalize_pkg_name(m.group(1)), (m.group(2) or "").strip(), (m.group(3) or "").strip()
 
 
-def _tag_is_compatible(tag: str, *, python_version: str | None, os_name: str | None) -> tuple[bool, str | None]:
+def _tag_is_compatible(
+    tag: str,
+    *,
+    python_version: str | None,
+    os_name: str | None,
+    machine: str | None = None,
+) -> tuple[bool, str | None]:
     parts = tag.split("-")
     if len(parts) != 3:
         return False, f"Malformed wheel tag '{tag}'."
@@ -129,6 +167,13 @@ def _tag_is_compatible(tag: str, *, python_version: str | None, os_name: str | N
     if os_name and "linux" in os_name.lower():
         if "win" in plat_tag or "macosx" in plat_tag:
             return False, f"Wheel platform tag '{plat_tag}' is incompatible with OS '{os_name}'."
+
+    if plat_tag != "any":
+        cur_machine = (machine or platform.machine()).lower()
+        if cur_machine in {"x86_64", "amd64"} and "aarch64" in plat_tag and "x86_64" not in plat_tag:
+            return False, f"Wheel platform '{plat_tag}' is incompatible with machine '{cur_machine}'."
+        if cur_machine in {"aarch64", "arm64"} and "x86_64" in plat_tag and "aarch64" not in plat_tag:
+            return False, f"Wheel platform '{plat_tag}' is incompatible with machine '{cur_machine}'."
 
     if python_version and python_version != "unknown" and py_tag.startswith("cp"):
         ver_parts = python_version.split(".")
@@ -159,6 +204,7 @@ def _parse_wheel_metadata(
 
     tags: list[str] = []
     requires: list[str] = []
+    requires_python: str | None = None
     pkg_name = pkg_guess
     pkg_ver = ver_guess
     has_wheel = False
@@ -181,6 +227,8 @@ def _parse_wheel_metadata(
                         pkg_name = normalize_pkg_name(line.split(":", 1)[1].strip())
                     elif line.startswith("Version:"):
                         pkg_ver = line.split(":", 1)[1].strip()
+                    elif line.startswith("Requires-Python:"):
+                        requires_python = line.split(":", 1)[1].strip() or None
                     elif line.startswith("Requires-Dist:"):
                         req = line.split(":", 1)[1].strip()
                         if req:
@@ -205,6 +253,22 @@ def _parse_wheel_metadata(
             incompatibility_reason="Wheel archive is missing .dist-info/WHEEL or .dist-info/METADATA.",
         )
 
+    if requires_python and python_version and python_version != "unknown":
+        if not _spec_satisfied(python_version, requires_python):
+            return WheelArtifact(
+                filename=path.name,
+                package=pkg_name,
+                version=pkg_ver,
+                sha256=digest,
+                tags=tags,
+                requires_python=requires_python,
+                requires_dist=requires,
+                compatible=False,
+                incompatibility_reason=(
+                    f"Requires-Python '{requires_python}' is incompatible with '{python_version}'."
+                ),
+            )
+
     if pkg_name == "torch":
         low = pkg_ver.lower()
         if "+cu" in low:
@@ -214,6 +278,7 @@ def _parse_wheel_metadata(
                 version=pkg_ver,
                 sha256=digest,
                 tags=tags,
+                requires_python=requires_python,
                 requires_dist=requires,
                 compatible=False,
                 incompatibility_reason=f"CUDA torch wheel '{pkg_ver}' is incompatible with AMD ROCm.",
@@ -225,6 +290,7 @@ def _parse_wheel_metadata(
                 version=pkg_ver,
                 sha256=digest,
                 tags=tags,
+                requires_python=requires_python,
                 requires_dist=requires,
                 compatible=False,
                 incompatibility_reason=f"CPU-only torch wheel '{pkg_ver}' is incompatible with AMD ROCm.",
@@ -248,6 +314,7 @@ def _parse_wheel_metadata(
         version=pkg_ver,
         sha256=digest,
         tags=tags,
+        requires_python=requires_python,
         requires_dist=requires,
         compatible=compat,
         incompatibility_reason=None if compat else reason,
@@ -255,7 +322,6 @@ def _parse_wheel_metadata(
 
 
 def scan_local_wheels(wheel_dir: Path | None) -> dict[str, list[str]]:
-    """Scan a local directory for `.whl` files and return `{normalized_pkg: [filenames]}`."""
     detailed = scan_local_wheels_detailed(wheel_dir)
     return {k: [a.filename for a in v] for k, v in detailed.items()}
 
@@ -266,7 +332,6 @@ def scan_local_wheels_detailed(
     python_version: str | None = None,
     os_name: str | None = None,
 ) -> dict[str, list[WheelArtifact]]:
-    """Scan a local directory for `.whl` files sorted by `(compatible, numeric_version, filename)`."""
     if wheel_dir is None:
         return {}
     target = Path(wheel_dir)
@@ -293,8 +358,8 @@ def _check_selection_requirements(
     installed: dict[str, str],
     *,
     python_version: str | None,
+    os_name: str | None = None,
 ) -> list[str]:
-    """Validate all active Requires-Dist constraints (ranges, exact pins, markers, missing deps)."""
     errors: list[str] = []
     available: dict[str, str] = {normalize_pkg_name(k): v for k, v in installed.items()}
     for pkg, art in selected.items():
@@ -306,7 +371,7 @@ def _check_selection_requirements(
             if parsed is None:
                 continue
             dep_name, spec, marker = parsed
-            if not _marker_active(marker, python_version=python_version):
+            if not _marker_active(marker, python_version=python_version, os_name=os_name):
                 continue
             actual = available.get(dep_name)
             if actual is None:
@@ -326,9 +391,11 @@ def check_pinned_requires(
     installed: dict[str, str],
     *,
     python_version: str | None = None,
+    os_name: str | None = None,
 ) -> list[str]:
-    """Public wrapper validating all active Requires-Dist constraints."""
-    return _check_selection_requirements(selected, installed, python_version=python_version)
+    return _check_selection_requirements(
+        selected, installed, python_version=python_version, os_name=os_name
+    )
 
 
 def solve_compatible_wheels(
@@ -337,12 +404,39 @@ def solve_compatible_wheels(
     installed: dict[str, str],
     *,
     python_version: str | None,
+    os_name: str | None = None,
 ) -> tuple[dict[str, WheelArtifact] | None, list[str]]:
-    """Backtracking solver picking one mutually compatible wheel per package."""
+    """Backtracking solver expanding transitive dependencies across compatible local wheels."""
     if not packages_to_install:
         return {}, []
 
-    ordered_pkgs = [normalize_pkg_name(p) for p in packages_to_install]
+    installed_norm = {normalize_pkg_name(k): v for k, v in installed.items()}
+    queue = [normalize_pkg_name(p) for p in packages_to_install]
+    seen = set(queue)
+    ordered_pkgs = list(queue)
+
+    # Expand transitive dependencies present in `available`.
+    idx = 0
+    while idx < len(queue):
+        pkg = queue[idx]
+        idx += 1
+        for art in available.get(pkg, []):
+            if not art.compatible:
+                continue
+            for raw_req in art.requires_dist:
+                parsed = _parse_requirement(raw_req)
+                if parsed is None:
+                    continue
+                dep_name, _, marker = parsed
+                if not _marker_active(marker, python_version=python_version, os_name=os_name):
+                    continue
+                if dep_name in seen or dep_name in installed_norm:
+                    continue
+                if dep_name in available:
+                    seen.add(dep_name)
+                    queue.append(dep_name)
+                    ordered_pkgs.append(dep_name)
+
     options: list[list[WheelArtifact]] = []
     for pkg in ordered_pkgs:
         compat = [w for w in available.get(pkg, []) if w.compatible]
@@ -359,18 +453,20 @@ def solve_compatible_wheels(
     last_errors: list[str] = []
     chosen: dict[str, WheelArtifact] = {}
 
-    def _dfs(idx: int) -> bool:
+    def _dfs(pos: int) -> bool:
         nonlocal last_errors
-        if idx == len(ordered_pkgs):
-            errs = _check_selection_requirements(chosen, installed, python_version=python_version)
+        if pos == len(ordered_pkgs):
+            errs = _check_selection_requirements(
+                chosen, installed_norm, python_version=python_version, os_name=os_name
+            )
             if not errs:
                 return True
             last_errors = errs
             return False
-        pkg = ordered_pkgs[idx]
-        for cand in options[idx]:
+        pkg = ordered_pkgs[pos]
+        for cand in options[pos]:
             chosen[pkg] = cand
-            if _dfs(idx + 1):
+            if _dfs(pos + 1):
                 return True
             del chosen[pkg]
         return False

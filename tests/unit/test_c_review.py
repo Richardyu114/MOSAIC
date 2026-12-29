@@ -254,3 +254,109 @@ def test_lock_tracks_revision_with_stable_workload_id(inputs, tmp_path):
         return build_stack_lock(workload.id, snapshot, plan.candidates[0],
                                 created_at="2026-12-29T00:00:00Z")
     assert diff_stack_locks(locked("revision-1"), locked("revision-2"))
+
+
+def test_required_library_arch(inputs, tmp_path):
+    import shutil
+
+    s, w = inputs
+    root = tmp_path / "catalog"
+    shutil.copytree("recipes", root)
+    for path in (root / "models").glob("*.yaml"):
+        item = yaml.safe_load(path.read_text())
+        item["optional_packages"].remove("aiter")
+        item["required_packages"].append("aiter")
+        path.write_text(yaml.safe_dump(item))
+    for pkg in ("torch", "sglang", "aiter"):
+        make_wheel(tmp_path, pkg, "2.6.0")
+    def planned():
+        return resolve_stack(s, w, recipes_dir=root, model_family="qwen3",
+                             offline_mode=True, wheel_dir=tmp_path)
+
+    assert planned().selected_candidate_id
+    lib = root / "libraries" / "aiter.yaml"
+    data = yaml.safe_load(lib.read_text())
+    data["supported_arches"] = ["gfx950"]
+    lib.write_text(yaml.safe_dump(data))
+    assert not any(c.strategy == "recipe_match" for c in planned().candidates)
+
+
+def test_unknown_mixed_group_is_not_confirmed(inputs, tmp_path):
+    s, w = inputs
+    s.devices.arch = ["gfx942", "gfx90a"]
+    s.devices.runtime_devices = []
+    make_wheel(tmp_path, "torch", "2.6.0")
+    make_wheel(tmp_path, "sglang", "0.5.0")
+    plan = resolve_stack(s, w, offline_mode=True, wheel_dir=tmp_path, model_family="qwen3")
+    assert not any(c.status == "eligible" for c in plan.candidates)
+
+
+def test_installed_conflict_with_rocm_build(tmp_path):
+    import os, subprocess, sys, venv
+
+    target = tmp_path / "workload"
+    venv.EnvBuilder(with_pip=False).create(target)
+    py = str(target / "bin" / "python")
+    make_wheel(tmp_path, "torch", "2.6.0+rocm10.0")
+    make_wheel(tmp_path, "sglang", "0.5.0", requires="torch>=2.7")
+    clean_env = {k: v for k, v in os.environ.items() if k != "PIP_CONSTRAINT"}
+    pip = [sys.executable, "-m", "pip", "--disable-pip-version-check", "--python", py]
+    subprocess.run([*pip, "install", "--no-index", "--no-deps",
+                    *map(str, tmp_path.glob("*.whl"))], check=True, env=clean_env)
+    check = subprocess.run([*pip, "check"], capture_output=True, text=True)
+    assert check.returncode == 1 and "torch>=2.7" in check.stdout
+    res = CliRunner().invoke(app, ["plan", "--config", str(CONFIG), "--json", "--offline",
+                                   "--workload-python", py, "--no-gpu-probes"])
+    assert json.loads(res.stdout).get("selected_candidate_id") != "reuse-existing-sglang"
+
+
+@pytest.mark.parametrize("case", [
+    "control", "transitive", "python", "local_build", "windows_marker", "machine",
+])
+def test_plan_matches_offline_install(inputs, tmp_path, monkeypatch, case):
+    import os, platform, sys
+    from mosaic.environments import create_managed_environment, install_dependencies
+
+    assert sys.platform == "linux" and sys.version_info[:2] == (3, 12)
+    monkeypatch.setenv("PIP_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setenv("PIP_FIND_LINKS", "")
+    s, w = inputs
+    folder = tmp_path / "approved"
+    folder.mkdir()
+    other = "x86_64" if platform.machine() == "aarch64" else "aarch64"
+    tag = f"cp312-cp312-linux_{other}" if case == "machine" else "py3-none-any"
+    ver = "2.6.0+rocm6.0" if case == "local_build" else "2.6.0"
+    req = {
+        "transitive": "mosaic-helper==1.0.0",
+        "python": "torch>=2.6\nRequires-Python: >=3.13",
+        "local_build": "torch==2.6.0+rocm7.0",
+        "windows_marker": 'torch==9.0; sys_platform == "win32"',
+    }.get(case, "torch==2.6.0")
+    make_wheel(folder, "torch", ver, tag=tag)
+    make_wheel(folder, "sglang", "0.5.0", requires=req)
+    if case == "transitive":
+        make_wheel(folder, "mosaic_helper", "1.0.0", requires="torch>=2.0.0")
+    plan = resolve_stack(s, w, offline_mode=True, wheel_dir=folder, model_family="qwen3")
+    env = create_managed_environment(tmp_path / "ws", "test", with_pip=True)
+    result = install_dependencies(env, ["torch", "sglang"], find_links=folder, no_index=True)
+    expected = case in {"control", "transitive", "windows_marker"}
+    assert (result.status == "installed") == expected
+    assert bool(plan.selected_candidate_id) == expected
+    if case == "transitive":
+        assert any(d.package.replace("_", "-") == "mosaic-helper" and d.artifact_sha256
+                   for d in plan.candidates[0].dependencies)
+
+
+def test_stack_lock_tracks_workload_shape(inputs, tmp_path):
+    s, w = inputs
+    make_wheel(tmp_path, "torch", "2.6.0")
+    make_wheel(tmp_path, "sglang", "0.5.0")
+
+    def locked():
+        plan = resolve_stack(s, w, offline_mode=True, wheel_dir=tmp_path, model_family="qwen3")
+        return build_stack_lock(w.id, s, plan.candidates[0], created_at="2026-12-29T00:00:00Z")
+
+    first = locked()
+    w.points[0].concurrency += 1
+    assert diff_stack_locks(first, locked())

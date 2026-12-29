@@ -7,6 +7,7 @@ from mosaic.stack.lockfile import (
     build_stack_lock,
     diff_stack_locks,
     read_stack_lock,
+    replay_stack_lock,
     write_stack_lock,
 )
 from mosaic.stack.models import (
@@ -37,6 +38,7 @@ __all__ = [
     "load_recipes",
     "normalize_pkg_name",
     "read_stack_lock",
+    "replay_stack_lock",
     "resolve_stack",
     "scan_local_wheels",
     "write_stack_lock",
