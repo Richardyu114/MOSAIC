@@ -154,3 +154,103 @@ def test_duplicate_catalog_ids_are_rejected(tmp_path):
         (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(dict(raw, source=name)))
     with pytest.raises(ValueError):
         load_recipes(tmp_path)
+
+
+def test_component_arch_is_enforced(inputs, tmp_path):
+    import shutil
+
+    snapshot, workload = inputs
+    root = tmp_path / "catalog"
+    shutil.copytree("recipes", root)
+    fw = root / "frameworks" / "sglang.yaml"
+    data = yaml.safe_load(fw.read_text())
+    data["supported_arches"] = ["gfx950"]
+    fw.write_text(yaml.safe_dump(data))
+    result = resolve_stack(snapshot, workload, recipes_dir=root / "models", model_family="qwen3")
+    assert not any(c.strategy == "recipe_match" for c in result.candidates)
+
+
+def test_mixed_group(inputs):
+    snapshot, workload = inputs
+    snapshot.devices.arch = ["gfx942", "gfx90a"]
+    snapshot.devices.runtime_devices = [
+        {"index": i, "arch": "gfx942" if i == 0 else "gfx90a"} for i in range(8)
+    ]
+    result = resolve_stack(snapshot, workload, model_family="qwen3")
+    assert not any(c.recipe_id and "gfx942" in c.recipe_id for c in result.candidates)
+
+
+def test_existing_cpu_build(inputs):
+    snapshot, workload = inputs
+    snapshot.devices.runtime_backend = "unknown"
+    snapshot.base.frameworks = {"torch": "2.6.0+cpu", "sglang": "0.5.0"}
+    result = resolve_stack(snapshot, workload)
+    assert not any(d.package == "torch" and d.action == "reuse"
+                   for c in result.candidates for d in c.dependencies)
+
+
+@pytest.mark.parametrize("bad", ["missing", "range", "marker", "abi", "empty_zip", "cuda"])
+def test_unusable_offline_build(inputs, tmp_path, bad):
+    snapshot, workload = inputs
+    tag = "cp312-cp311-linux_x86_64" if bad == "abi" else "py3-none-any"
+    req = {"missing": "fixture-missing==1.0", "range": "torch>=2.7,<3",
+           "marker": 'torch==9.9.9; python_version >= "3.9"'}.get(bad, "")
+    make_wheel(tmp_path, "torch", "2.6.0+cu124" if bad == "cuda" else "2.6.0", tag=tag)
+    if bad == "empty_zip":
+        with zipfile.ZipFile(next(tmp_path.glob("torch-*.whl")), "w") as archive:
+            archive.writestr("placeholder.txt", "")
+    make_wheel(tmp_path, "sglang", "0.5.0", requires=req)
+    result = resolve_stack(snapshot, workload, offline_mode=True, wheel_dir=tmp_path)
+    assert result.selected_candidate_id is None
+
+
+@pytest.mark.parametrize("versions,required", [
+    (["2.6.0", "2.7.0"], "2.6.0"),
+    (["2.9.0", "2.10.0"], "2.10.0"),
+])
+def test_available_compatible_pair(inputs, tmp_path, versions, required):
+    snapshot, workload = inputs
+    for version in versions:
+        make_wheel(tmp_path, "torch", version)
+    make_wheel(tmp_path, "sglang", "0.5.0", requires=f"torch=={required}")
+    result = resolve_stack(snapshot, workload, offline_mode=True, wheel_dir=tmp_path)
+    assert result.selected_candidate_id is not None
+    deps = result.candidates[0].dependencies
+    assert next(d.selected_version for d in deps if d.package == "torch") == required
+
+
+@pytest.mark.parametrize("field,value", [
+    ("rocm_version", "5.0.0"), ("workload_python_version", "3.8.10")
+])
+def test_fallback_preserves_platform_conflict(inputs, tmp_path, field, value):
+    snapshot, workload = inputs
+    setattr(snapshot.base, field, value)
+    make_wheel(tmp_path, "torch", "2.6.0")
+    make_wheel(tmp_path, "sglang", "0.5.0")
+    result = resolve_stack(snapshot, workload, offline_mode=True, wheel_dir=tmp_path)
+    assert result.selected_candidate_id is None
+
+
+def test_local_model_scopes_evidence_without_hint(inputs, tmp_path):
+    snapshot, workload = inputs
+    workload.model.path = str(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    recipes = load_recipes()
+    for recipe in recipes:
+        if recipe.model_families:
+            recipe.evidence_level = EvidenceLevel.VALIDATED
+    result = resolve_stack(snapshot, workload, recipes=recipes)
+    assert "qwen" not in (result.selected_candidate_id or "")
+
+
+def test_lock_tracks_revision_with_stable_workload_id(inputs, tmp_path):
+    snapshot, workload = inputs
+    make_wheel(tmp_path, "torch", "2.6.0")
+    make_wheel(tmp_path, "sglang", "0.5.0")
+
+    def locked(revision):
+        workload.model.revision = revision
+        plan = resolve_stack(snapshot, workload, offline_mode=True, wheel_dir=tmp_path)
+        return build_stack_lock(workload.id, snapshot, plan.candidates[0],
+                                created_at="2026-12-29T00:00:00Z")
+    assert diff_stack_locks(locked("revision-1"), locked("revision-2"))

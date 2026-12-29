@@ -1,16 +1,18 @@
-"""Deterministic compatibility checks for AMD ROCm container stacks.
-
-Applies unified GPU grant, compute verification, model-family, evidence expiry,
-and offline wheel compatibility rules across all candidate strategies.
-"""
+"""Deterministic compatibility checks for AMD ROCm container stacks."""
 
 from __future__ import annotations
+
+from typing import Any
 
 from mosaic.domain.workload import WorkloadManifest
 from mosaic.runner.redaction import sanitize_text
 from mosaic.runtime.capabilities import RuntimeSnapshot
 from mosaic.stack.models import DependencyAction, EvidenceLevel, Recipe
-from mosaic.stack.sources import WheelArtifact, check_pinned_requires, normalize_pkg_name
+from mosaic.stack.sources import (
+    WheelArtifact,
+    normalize_pkg_name,
+    solve_compatible_wheels,
+)
 
 
 def _matches_prefix(value: str, prefixes: list[str]) -> bool:
@@ -20,14 +22,15 @@ def _matches_prefix(value: str, prefixes: list[str]) -> bool:
 def check_gpu_eligibility(
     snapshot: RuntimeSnapshot,
     target_gpus: int,
+    *,
+    required_arches: list[str] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
-    """Unified GPU grant & compute-verification check shared by reuse, recipe, and fallback."""
+    """Unified GPU grant, compute-verification, and mixed-architecture count check."""
     exclusions: list[str] = []
     unknowns: list[str] = []
     recommendations: list[str] = []
     d = snapshot.devices
 
-    # Known insufficient grant blocks even when probes are disabled (--no-gpu-probes).
     if d.assigned is not None and d.assigned < target_gpus:
         exclusions.append(
             f"Insufficient platform GPU grant: target={target_gpus}, assigned={d.assigned}."
@@ -36,7 +39,6 @@ def check_gpu_eligibility(
             f"Request a platform container allocation with at least {target_gpus} GPUs."
         )
 
-    # Failed compute verification blocks across all strategies.
     if d.gpu_smoke == "failed":
         exclusions.append(
             f"GPU compute verification failed (verified_count={d.verified_count}, visible={d.visible})."
@@ -49,6 +51,28 @@ def check_gpu_eligibility(
         effective = d.visible
         if d.assigned is not None:
             effective = min(effective, d.assigned)
+
+        # When per-device runtime data and required_arches exist, count only MATCHING devices.
+        if required_arches and d.runtime_devices:
+            dev_arches = [
+                str(dev.get("arch", "")).split(":")[0]
+                for dev in d.runtime_devices
+                if isinstance(dev, dict)
+            ]
+            if any(dev_arches):
+                matching_count = sum(1 for a in dev_arches if a in required_arches)
+                if d.assigned is not None:
+                    matching_count = min(matching_count, d.assigned)
+                if matching_count < target_gpus:
+                    exclusions.append(
+                        f"Insufficient matching-arch GPUs for {required_arches}: "
+                        f"matching={matching_count}, target={target_gpus}."
+                    )
+                    recommendations.append(
+                        f"Request at least {target_gpus} GPUs with architecture {required_arches}."
+                    )
+                return exclusions, unknowns, recommendations
+
         if effective < target_gpus:
             exclusions.append(
                 f"Insufficient confirmed GPUs: target={target_gpus}, effective={effective} "
@@ -64,17 +88,21 @@ def check_gpu_eligibility(
 
 
 def check_is_amd_compatible_torch(snapshot: RuntimeSnapshot) -> list[str]:
-    """Return exclusion reasons if the existing PyTorch/backend build is non-AMD (e.g., CUDA)."""
+    """Return exclusion reasons if the existing PyTorch/backend build is non-AMD or CPU-only."""
     exclusions: list[str] = []
     if snapshot.devices.runtime_backend.upper() == "CUDA":
         exclusions.append(
             "Detected runtime backend 'CUDA'; non-AMD build cannot be reused as an AMD ROCm baseline."
         )
     installed = {normalize_pkg_name(k): v for k, v in snapshot.base.frameworks.items()}
-    torch_ver = installed.get("torch", "")
-    if "+cu" in torch_ver.lower():
+    torch_ver = installed.get("torch", "").lower()
+    if "+cu" in torch_ver:
         exclusions.append(
-            f"Detected CUDA PyTorch build ('{torch_ver}'); cannot reuse as an AMD ROCm baseline."
+            f"Detected CUDA PyTorch build ('{installed['torch']}'); cannot reuse as an AMD ROCm baseline."
+        )
+    if "+cpu" in torch_ver:
+        exclusions.append(
+            f"Detected CPU-only PyTorch build ('{installed['torch']}'); cannot reuse as an AMD ROCm baseline."
         )
     return exclusions
 
@@ -87,7 +115,7 @@ def resolve_dependencies(
     offline_mode: bool,
     local_wheels_detailed: dict[str, list[WheelArtifact]],
 ) -> tuple[list[DependencyAction], list[str], list[str], list[str], dict[str, WheelArtifact]]:
-    """Resolve required/optional packages against installed versions and detailed local wheels."""
+    """Resolve required/optional packages using backtracking over compatible offline wheels."""
     installed_norm = {
         normalize_pkg_name(k): v for k, v in snapshot.base.frameworks.items()
     }
@@ -95,88 +123,84 @@ def resolve_dependencies(
     exclusions: list[str] = []
     unknowns: list[str] = []
     recommendations: list[str] = []
-    selected_wheels: dict[str, WheelArtifact] = {}
 
+    to_install: list[str] = []
     for pkg in required_packages:
         norm = normalize_pkg_name(pkg)
         if norm in installed_norm:
-            deps.append(
-                DependencyAction(
-                    package=pkg,
-                    action="reuse",
-                    installed_version=installed_norm[norm],
-                    selected_version=installed_norm[norm],
-                    source="existing_environment",
-                    reason="Already installed in target workload environment.",
+            if norm == "torch" and ("+cu" in installed_norm[norm].lower() or "+cpu" in installed_norm[norm].lower()):
+                # Do NOT mark a CUDA or CPU-only torch build as reusable.
+                to_install.append(pkg)
+            else:
+                deps.append(
+                    DependencyAction(
+                        package=pkg,
+                        action="reuse",
+                        installed_version=installed_norm[norm],
+                        selected_version=installed_norm[norm],
+                        source="existing_environment",
+                        reason="Already installed in target workload environment.",
+                    )
                 )
-            )
-            continue
-
-        candidates = local_wheels_detailed.get(norm, [])
-        compatible = [w for w in candidates if w.compatible]
-        if compatible:
-            chosen = compatible[0]
-            selected_wheels[norm] = chosen
-            deps.append(
-                DependencyAction(
-                    package=pkg,
-                    action="install",
-                    selected_version=chosen.version,
-                    selected_artifact=chosen.filename,
-                    artifact_sha256=chosen.sha256,
-                    available_wheels=[w.filename for w in compatible],
-                    source="local_wheel_dir",
-                    reason="Not installed; compatible offline wheel selected.",
-                )
-            )
-        elif candidates:
-            reasons = "; ".join(
-                sorted({w.incompatibility_reason or "incompatible tag" for w in candidates})
-            )
-            deps.append(
-                DependencyAction(
-                    package=pkg,
-                    action="missing",
-                    available_wheels=[w.filename for w in candidates],
-                    source="local_wheel_dir",
-                    reason=sanitize_text(f"Local wheel(s) incompatible: {reasons}"),
-                )
-            )
-            exclusions.append(
-                sanitize_text(f"Incompatible offline wheel(s) for '{pkg}': {reasons}")
-            )
-            recommendations.append(
-                f"Provide a Linux/ROCm Python {snapshot.base.workload_python_version}-compatible wheel for '{pkg}'."
-            )
-        elif offline_mode:
-            deps.append(
-                DependencyAction(
-                    package=pkg,
-                    action="missing",
-                    source="offline_required",
-                    reason="Missing in workload environment and absent from offline wheel directory.",
-                )
-            )
-            exclusions.append(
-                f"Offline mode: required package '{pkg}' is neither installed nor in local wheel_dir."
-            )
-            recommendations.append(
-                f"Provide an approved offline wheel for '{pkg}' matching ROCm/Python."
-            )
         else:
-            deps.append(
-                DependencyAction(
-                    package=pkg,
-                    action="install",
-                    source="approved_mirror_required",
-                    reason="Not installed; requires approved package index or offline wheel.",
-                )
-            )
-            unknowns.append(f"package_source_unverified:{pkg}")
+            to_install.append(pkg)
 
-    # Check pinned Requires-Dist constraints among selected wheels and installed packages.
-    req_errors = check_pinned_requires(selected_wheels, installed_norm)
-    exclusions.extend(req_errors)
+    selected_wheels: dict[str, WheelArtifact] = {}
+    if to_install:
+        if offline_mode or any(normalize_pkg_name(p) in local_wheels_detailed for p in to_install):
+            solved, solve_errors = solve_compatible_wheels(
+                to_install,
+                local_wheels_detailed,
+                installed_norm,
+                python_version=snapshot.base.workload_python_version,
+            )
+            if solved is not None:
+                selected_wheels = solved
+                for pkg in to_install:
+                    norm = normalize_pkg_name(pkg)
+                    chosen = solved[norm]
+                    deps.append(
+                        DependencyAction(
+                            package=pkg,
+                            action="install",
+                            selected_version=chosen.version,
+                            selected_artifact=chosen.filename,
+                            artifact_sha256=chosen.sha256,
+                            available_wheels=[
+                                w.filename for w in local_wheels_detailed.get(norm, []) if w.compatible
+                            ],
+                            source="local_wheel_dir",
+                            reason="Not installed; mutually compatible offline wheel selected.",
+                        )
+                    )
+            else:
+                for pkg in to_install:
+                    norm = normalize_pkg_name(pkg)
+                    all_w = local_wheels_detailed.get(norm, [])
+                    deps.append(
+                        DependencyAction(
+                            package=pkg,
+                            action="missing",
+                            available_wheels=[w.filename for w in all_w],
+                            source="local_wheel_dir" if all_w else "offline_required",
+                            reason="No mutually compatible offline wheel set satisfied all constraints.",
+                        )
+                    )
+                exclusions.extend(sanitize_text(e) for e in solve_errors)
+                recommendations.append(
+                    f"Provide a mutually compatible Linux/ROCm Python {snapshot.base.workload_python_version} offline wheel set."
+                )
+        else:
+            for pkg in to_install:
+                deps.append(
+                    DependencyAction(
+                        package=pkg,
+                        action="install",
+                        source="approved_mirror_required",
+                        reason="Not installed; requires approved package index or offline wheel.",
+                    )
+                )
+                unknowns.append(f"package_source_unverified:{pkg}")
 
     for pkg in optional_packages:
         norm = normalize_pkg_name(pkg)
@@ -215,46 +239,59 @@ def check_recipe_compatibility(
     offline_mode: bool = False,
     local_wheels: dict[str, list[str]] | None = None,
     local_wheels_detailed: dict[str, list[WheelArtifact]] | None = None,
+    components: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str], list[DependencyAction], list[str]]:
-    """Evaluate `recipe` against `snapshot` and `workload`."""
+    """Evaluate `recipe` against `snapshot`, `workload`, and component catalog records."""
     exclusions: list[str] = []
     unknowns: list[str] = []
     recommendations: list[str] = []
 
-    # 0. Expired evidence cannot be auto-selected.
     if recipe.evidence_level == EvidenceLevel.EXPIRED:
         exclusions.append(
             f"Recipe '{recipe.recipe_id}' evidence is expired and requires re-validation."
         )
 
-    # 1. User-specified framework is a hard constraint.
     if recipe.framework != workload.serving.framework:
         exclusions.append(
             f"Framework mismatch: recipe uses '{recipe.framework}', "
             f"workload requires '{workload.serving.framework}'."
         )
 
-    # 2. User-specified precision is a hard constraint (never auto-downgrade).
     if recipe.precisions and workload.serving.precision not in recipe.precisions:
         exclusions.append(
             f"Precision mismatch: recipe supports {recipe.precisions}, "
             f"workload requires '{workload.serving.precision}'."
         )
 
-    # 3. GPU architecture check.
+    # Intersect recipe gpu_arches with the referenced framework component record if present.
+    effective_arches = list(recipe.gpu_arches)
+    if components:
+        fw_rec = components.get("frameworks", {}).get(recipe.framework)
+        if isinstance(fw_rec, dict) and fw_rec.get("supported_arches"):
+            fw_arches = [str(a) for a in fw_rec["supported_arches"]]
+            effective_arches = (
+                [a for a in effective_arches if a in fw_arches]
+                if effective_arches
+                else fw_arches
+            )
+            if not effective_arches:
+                exclusions.append(
+                    f"Framework component '{recipe.framework}' supported_arches {fw_arches} "
+                    f"do not overlap recipe gpu_arches {recipe.gpu_arches}."
+                )
+
     arches = [a.split(":")[0] for a in snapshot.devices.arch]
-    if recipe.gpu_arches:
+    if effective_arches:
         if not arches:
             unknowns.append("gpu_arch_unknown")
-        elif not any(a in recipe.gpu_arches for a in arches):
+        elif not any(a in effective_arches for a in arches):
             exclusions.append(
-                f"GPU architecture mismatch: detected {arches}, recipe requires {recipe.gpu_arches}."
+                f"GPU architecture mismatch: detected {arches}, required {effective_arches}."
             )
             recommendations.append(
-                f"Request a container on {recipe.gpu_arches} hardware for recipe '{recipe.recipe_id}'."
+                f"Request a container on {effective_arches} hardware for recipe '{recipe.recipe_id}'."
             )
 
-    # 4. ROCm userspace version check.
     rocm_ver = snapshot.base.rocm_version
     if recipe.rocm_prefixes:
         if not rocm_ver:
@@ -268,7 +305,6 @@ def check_recipe_compatibility(
                 f"Request a base ROCm container matching {recipe.rocm_prefixes} from the platform."
             )
 
-    # 5. Target workload Python version check.
     wl_py_ver = snapshot.base.workload_python_version
     if recipe.python_prefixes:
         if not wl_py_ver or wl_py_ver == "unknown":
@@ -282,21 +318,20 @@ def check_recipe_compatibility(
                 f"Provide a container or workload interpreter matching Python {recipe.python_prefixes}."
             )
 
-    # 6. Unified GPU grant, compute verification, and confirmed device count check.
     target_gpus = workload.serving.gpu_count
     if target_gpus < recipe.min_gpus:
         exclusions.append(
             f"Target GPU count {target_gpus} is below recipe minimum {recipe.min_gpus}."
         )
-    gpu_excl, gpu_unk, gpu_recs = check_gpu_eligibility(snapshot, target_gpus)
+    gpu_excl, gpu_unk, gpu_recs = check_gpu_eligibility(
+        snapshot, target_gpus, required_arches=effective_arches or None
+    )
     exclusions.extend(gpu_excl)
     unknowns.extend(gpu_unk)
     recommendations.extend(gpu_recs)
 
-    # 7. Non-AMD existing torch build check (when torch is already installed).
     exclusions.extend(check_is_amd_compatible_torch(snapshot))
 
-    # 8. Model-family scoping: mismatched family is EXCLUDED (never wins or blocks fallback).
     if recipe.model_families:
         fam = (model_family or "").strip().lower()
         if not fam:
@@ -306,10 +341,8 @@ def check_recipe_compatibility(
                 f"Model family mismatch: workload is '{fam}', recipe supports {recipe.model_families}."
             )
 
-    # 9. Dependency resolution with wheel tag/metadata/Requires-Dist checks.
     detailed = local_wheels_detailed if local_wheels_detailed is not None else {}
     if not detailed and local_wheels:
-        # Backwards-compat for simple filename-only dicts.
         detailed = {
             normalize_pkg_name(k): [
                 WheelArtifact(

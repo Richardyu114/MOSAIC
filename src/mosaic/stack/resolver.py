@@ -7,12 +7,13 @@ and produces stable rankings for identical inputs.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from mosaic.domain.workload import WorkloadManifest
 from mosaic.runner.redaction import sanitize_text
 from mosaic.runtime.capabilities import RuntimeSnapshot
-from mosaic.stack.catalog import load_recipes
+from mosaic.stack.catalog import load_component_catalog, load_recipes
 from mosaic.stack.compatibility import (
     check_gpu_eligibility,
     check_is_amd_compatible_torch,
@@ -207,6 +208,33 @@ def _synthesize_minimal_fallback(
     )
 
 
+def _infer_model_family(
+    workload: WorkloadManifest,
+    model_family: str | None,
+) -> tuple[str | None, list[str]]:
+    """Read local `config.json` `model_type` (read-only) to scope recipes without requiring a hint."""
+    warnings: list[str] = []
+    detected: str | None = None
+    if workload.model.path:
+        cfg_path = Path(workload.model.path) / "config.json"
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                raw_type = data.get("model_type")
+                if isinstance(raw_type, str) and raw_type.strip():
+                    detected = raw_type.strip().lower()
+            except (OSError, json.JSONDecodeError, ValueError):
+                warnings.append("Could not parse local model config.json for model_type.")
+
+    hint = model_family.strip().lower() if model_family and model_family.strip() else None
+    if hint and detected and not (hint == detected or hint.startswith(detected) or detected.startswith(hint)):
+        warnings.append(
+            f"Model family hint '{hint}' contradicts local config.json model_type '{detected}'; using detected '{detected}'."
+        )
+        return detected, warnings
+    return detected or hint, warnings
+
+
 def resolve_stack(
     snapshot: RuntimeSnapshot,
     workload: WorkloadManifest,
@@ -219,12 +247,14 @@ def resolve_stack(
 ) -> StackPlan:
     """Resolve and deterministically rank candidate AMD inference stacks (read-only)."""
     catalog = recipes if recipes is not None else load_recipes(recipes_dir)
+    components = load_component_catalog(recipes_dir) if recipes is None else {}
     local_wheels_detailed = scan_local_wheels_detailed(
         wheel_dir,
         python_version=snapshot.base.workload_python_version,
         os_name=snapshot.base.os,
     )
-    warnings: list[str] = [sanitize_text(w) for w in snapshot.warnings]
+    effective_family, fam_warnings = _infer_model_family(workload, model_family)
+    warnings: list[str] = [sanitize_text(w) for w in [*snapshot.warnings, *fam_warnings]]
 
     if offline_mode and wheel_dir is None:
         warnings.append(
@@ -233,9 +263,11 @@ def resolve_stack(
 
     eligible: list[StackCandidate] = []
     excluded: list[StackCandidate] = []
+    platform_conflict_seen = False
 
-    reuse_cand = _check_existing_reuse(snapshot, workload, model_family=model_family)
+    reuse_cand = _check_existing_reuse(snapshot, workload, model_family=effective_family)
     if reuse_cand is not None:
+        reuse_cand.versions.declared["model_revision"] = workload.model.revision
         if reuse_cand.status == "excluded":
             excluded.append(reuse_cand)
         else:
@@ -247,11 +279,26 @@ def resolve_stack(
             recipe,
             snapshot,
             workload,
-            model_family=model_family,
+            model_family=effective_family,
             offline_mode=offline_mode,
             local_wheels_detailed=local_wheels_detailed,
+            components=components,
         )
-        fam = (model_family or "").strip().lower()
+        if recipe.framework == workload.serving.framework and any(
+            kw in e
+            for e in excl
+            for kw in (
+                "ROCm version incompatible",
+                "Python version incompatible",
+                "GPU architecture mismatch",
+                "supported_arches",
+                "Insufficient",
+                "GPU compute verification failed",
+            )
+        ):
+            platform_conflict_seen = True
+
+        fam = (effective_family or "").strip().lower()
         is_exact_family = bool(
             recipe.model_families
             and fam
@@ -266,7 +313,7 @@ def resolve_stack(
             f"Matched catalog recipe '{recipe.recipe_id}' ({recipe.evidence_level.value})."
         ]
         if is_exact_family:
-            rank_reasons.append(f"Model family '{model_family}' matches recipe scope.")
+            rank_reasons.append(f"Model family '{effective_family}' matches recipe scope.")
         if install_count == 0 and not excl:
             rank_reasons.append("All required packages are already installed.")
         elif needs_install:
@@ -301,6 +348,7 @@ def resolve_stack(
                     "framework": recipe.framework,
                     "precision": workload.serving.precision,
                     "gpu_count": workload.serving.gpu_count,
+                    "model_revision": workload.model.revision,
                     "required_packages": recipe.required_packages,
                     "backend_defaults": recipe.backend_defaults,
                 },
@@ -319,13 +367,16 @@ def resolve_stack(
         else:
             eligible.append(cand)
 
-    if not exact_recipe_matched and not eligible:
+    # Synthesize minimal fallback ONLY when no exact recipe matched AND no platform
+    # conflict already excluded all recipes for this framework.
+    if not exact_recipe_matched and not eligible and not platform_conflict_seen:
         fallback = _synthesize_minimal_fallback(
             snapshot,
             workload,
             offline_mode=offline_mode,
             local_wheels_detailed=local_wheels_detailed,
         )
+        fallback.versions.declared["model_revision"] = workload.model.revision
         if fallback.status == "excluded":
             excluded.append(fallback)
         else:
