@@ -1,0 +1,12 @@
+schema_version: 1
+platform_id: gfx942
+gpu_names:
+  - AMD Instinct MI300X
+  - AMD Instinct MI325X
+recommended_backends:
+  - aiter
+  - triton
+  - hipblaslt
+notes:
+  - Base container provides driver access and ROCm userspace.
+  - Device inventory and runtime visibility must be verified inside the workload interpreter.

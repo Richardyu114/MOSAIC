@@ -1,0 +1,20 @@
+# Sanitized example workload manifest for MI325X / gfx942 + SGLang planning.
+schema_version: 1
+id: example-mi325x-sglang
+model:
+  access: local_weights
+  path: /models/example-model
+  revision: example-rev
+serving:
+  framework: sglang
+  gpu_count: 8
+  precision: bf16
+points:
+  - id: short
+    input_tokens: 512
+    output_tokens: 128
+    concurrency: 4
+  - id: long
+    input_tokens: 8192
+    output_tokens: 512
+    concurrency: 16

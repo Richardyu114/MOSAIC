@@ -11,6 +11,7 @@ license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27",
+    "packaging>=24.2",
     "jinja2>=3.1",
     "pydantic>=2.7",
     "pyyaml>=6.0",
@@ -28,6 +29,9 @@ mosaic = "mosaic.cli.app:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mosaic"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"recipes" = "mosaic/stack/_recipes"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

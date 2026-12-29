@@ -1,0 +1,11 @@
+schema_version: 1
+library_id: aiter
+package_name: aiter
+supported_arches:
+  - gfx942
+  - gfx950
+role: optional_attention_and_moe_kernels
+source: https://github.com/ROCm/aiter
+evidence_level: documented
+notes:
+  - Optional accelerator library; validate actual backend loading after server bring-up.
